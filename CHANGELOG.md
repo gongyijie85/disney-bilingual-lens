@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2.2.7（2026-09-09）
+
+- 打包：新增一键打包脚本 build.ps1，产出 Chromium 安装包（Chrome / Edge / Brave / Opera）与 Firefox 安装包（.xpi），发布至 GitHub Releases，下载即用
+- Firefox 适配：新增 firefox-manifest.json（事件页 background.scripts、gecko 扩展 ID、strict_min_version 132.0——requestVideoFrameCallback 与 world:MAIN 所需版本）；代码零改动复用（Firefox MV3 的 chrome.* 命名空间自 109 起支持 Promise）
+- 安装说明：README 新增"下载现成安装包"安装方式，含 Firefox 主机权限手动授予步骤与 Safari 不支持说明
+- 修复：build.ps1 在 PowerShell 5.1 下因 UTF-8 无 BOM 中文注释被按 ANSI 解析导致语法损坏的问题（脚本须保存为 UTF-8 with BOM）
+
 ## 2.2.6（2026-09-09）
 
 - 修复：换集后旧字幕轨的 30s 清单重拉定时器未清除，旧轨道 URL 被永久重拉（资源泄漏）

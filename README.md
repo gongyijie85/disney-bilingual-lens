@@ -2,7 +2,7 @@
 
 Disney+ 网页版英语学习插件：英文官方字幕 + 中文（官方优先 / 机器翻译兜底）双语显示，点击英文单词查词，自带诊断面板。
 
-支持 Chrome / Edge（Chromium 内核，Chrome 116+）。
+支持 Chrome / Edge（Chromium 内核，Chrome 116+）与 Firefox 132+。
 
 ---
 
@@ -22,7 +22,31 @@ v2 的对策：
 - **诊断角标**：页面右上角常驻 `DBLens` 徽标（绿/黄/红），点击展开轨道、字幕条数、时钟源、最近错误，一眼定位卡在哪一步
 - 支持滑动窗口字幕清单（30s 定期重拉、按 sequence 接力合并），支持 `X-TIMESTAMP-MAP` 时间归一
 
+---
+
 ## 安装
+
+### 方式一：下载现成安装包（推荐）
+
+到 [Releases](https://github.com/gongyijie85/disney-bilingual-lens/releases) 下载最新版，按浏览器选择：
+
+**Chrome / Edge / Brave / Opera**（下载 `*-chromium.zip`）：
+
+1. 解压 zip 到一个**长期保留**的目录（不要放在下载夹里直接双击运行）
+2. Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`）
+3. 打开「**开发人员模式**」，点「**加载已解压的扩展程序**」，选中解压出的文件夹（内含 `manifest.json`）
+4. 打开/刷新一部 Disney+ 影片，右上角出现 `DBLens` 徽标即已接管
+
+**Firefox 132+**（下载 `*-firefox.xpi`）：
+
+1. 打开 `about:debugging#/runtime/this-firefox`
+2. 点「**临时载入附加组件**」，选中下载的 `.xpi` 文件
+3. 打开 `about:addons` → 找到本扩展 → 「**权限**」→ 勾选全部主机权限（Firefox 不会自动授予，不勾选则字幕不显示）
+4. 临时载入的扩展在浏览器重启后失效，需重新载入一次（这是 Firefox 对未签名扩展的限制；如需永久安装，后续可提交 Mozilla 商店签名）
+
+**Safari**：暂不支持（Safari 扩展需 macOS + Xcode + Apple 开发者账号打包，Windows 无法生成）。
+
+### 方式二：从源码目录加载
 
 1. 把 `disney-bilingual-lens` 整个文件夹放到一个**长期保留**的目录
 2. Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`）
@@ -135,13 +159,15 @@ v2 的对策：
 
 ```
 disney-bilingual-lens/
-├── manifest.json          # MV3 清单
+├── manifest.json          # MV3 清单（Chrome / Edge / Chromium 系）
+├── firefox-manifest.json  # Firefox 专用清单（事件页 background + gecko 配置）
+├── build.ps1              # 一键打包脚本 → dist\ 下 chromium.zip / firefox.xpi
 ├── src/
 │   ├── injected.js        # MAIN world：hook fetch/XHR 捕获 .m3u8 地址（不读响应体）
 │   ├── core.js            # HLS master/media playlist + WebVTT 解析（无依赖）
 │   ├── content.js         # 隔离 world 编排：轨道加载、时间同步、翻译队列、状态机
 │   ├── ui.js              # Shadow DOM：双语字幕、查词卡、诊断角标
-│   └── background.js      # Service Worker：Google 翻译 / 词典代理 + 本机缓存
+│   └── background.js      # 后台：Chrome 为 Service Worker，Firefox 为事件页
 ├── popup/                 # 设置弹窗（含实时状态）
 ├── icons/
 └── test-core.js           # 解析层自测（node test-core.js，41 项断言）

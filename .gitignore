@@ -1,2 +1,4 @@
-# 发布 zip 产物不入库
+# 发布 zip / xpi 产物与构建目录不入库（安装包走 GitHub Releases）
 *.zip
+*.xpi
+dist/
