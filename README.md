@@ -161,6 +161,8 @@ v2 的对策：
 disney-bilingual-lens/
 ├── manifest.json          # MV3 清单（Chrome / Edge / Chromium 系）
 ├── firefox-manifest.json  # Firefox 专用清单（事件页 background + gecko 配置）
+├── CONTEXT.md             # 术语表（消歧四个同名 offset 等），不含实现细节
+├── docs/adr/              # 架构决策记录 0001–0005（范围冻结、可用性承诺等）
 ├── build.ps1              # 一键打包脚本 → dist\ 下 chromium.zip / firefox.xpi
 ├── src/
 │   ├── injected.js        # MAIN world：hook fetch/XHR 捕获 .m3u8 地址（不读响应体）
@@ -169,15 +171,40 @@ disney-bilingual-lens/
 │   ├── ui.js              # Shadow DOM：双语字幕、查词卡、诊断角标
 │   └── background.js      # 后台：Chrome 为 Service Worker，Firefox 为事件页
 ├── popup/                 # 设置弹窗（含实时状态）
+├── tests/
+│   ├── run.js             # 统一入口：node tests/run.js
+│   ├── stubs.js           # 浏览器/扩展 API 桩，驱动真实 content.js
+│   ├── assert.js          # 断言收集与退出码
+│   ├── settings-and-retry.js   # 设置切换生效 + 翻译失败退避
+│   ├── segment-backoff.js      # 分段失败退避与标毒
+│   └── render-guard.html       # DOM 用例，由 headless Chromium 执行
+├── .github/workflows/ci.yml
 ├── icons/
 └── test-core.js           # 解析层自测（node test-core.js，41 项断言）
 ```
 
 ## 自测
 
+解析层单跑（无需浏览器）：
+
 ```
 node test-core.js
 ```
+
+完整套件：
+
+```
+node tests/run.js
+```
+
+`tests/run.js` 会跑解析层自测、两个 Node 行为用例（用桩驱动**真实的** `content.js`，覆盖设置切换与失败退避），并调用本机的 Chromium / Edge，以 headless + `--virtual-time-budget` 跑 DOM 用例（`tests/render-guard.html`，覆盖字幕重渲染与点词高亮）。整条链路零依赖、无构建步骤。
+
+两个辅助开关：
+
+- `DBL_SRC=<目录>` 让行为用例改用指定目录下的源码，用于把同一套断言打到另一个版本上做 A/B 对照
+- `DBL_ALLOW_NO_BROWSER=1` 在无浏览器环境下跳过 DOM 用例；**CI 里不要用**，跳过等于没测
+
+上述用例都以"同一套断言分别跑在修复前 / 修复后源码"的方式验证过判别力——在 v2.2.7 基线上，`settings-and-retry` 红 7 条、`segment-backoff` 红 3 条、`render-guard` 红 3 条，且红的正是对应缺陷本身。
 
 ## 隐私
 

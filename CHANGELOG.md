@@ -1,5 +1,13 @@
 # 更新日志
 
+## 内部变更（2026-09-11）· 不进产物包，不升版本号
+
+- 新增 `tests/`：`run.js` 统一入口、`stubs.js`（驱动**真实** `content.js` 的浏览器/扩展 API 桩）、`assert.js`、`settings-and-retry.js`（B3 设置切换生效 + B2 翻译失败退避）、`segment-backoff.js`（B1 分段退避与标毒）、`render-guard.html`（P1 重渲染与点词高亮，交 headless Chromium 执行）
+- 新增 `.github/workflows/ci.yml`：语法检查 + `node tests/run.js`；DOM 用例用 ubuntu runner 自带的 Chrome，**不引入 puppeteer/playwright**，保住仓库零依赖无构建步骤的身份。找不到浏览器时 run.js 判失败而非静默跳过
+- 判别力验证：同一套断言打到 v2.2.7 基线（commit `041a710`）上，`settings-and-retry` 红 7 条、`segment-backoff` 红 3 条、`render-guard` 红 3 条，红的均是对应缺陷本身；修复后 68 项断言全过（含 test-core 41 项）
+- 修正过程中发现：`B3 模式切换` 用例初版把桩的初始 `mode` 直接设成 `translate`，等于没演示"切换"动作，因而在未修复代码上也通过——已改为以 `auto` 启动再切换，重测后基线转红
+- 文档：ADR-0001 补注后续变更，澄清"加测试"的动机是保护修复不被改回，不推翻"不为展示而补工程化"的否决（ESLint / 拆分 content.js 仍未做）；README 更新自测章节与文件结构
+
 ## 2.2.9（2026-09-11）
 
 - 修复：字幕分段加载失败会**逐帧重打**（`loadSegment` 在 catch 里回滚"已加载"标记，而渲染循环按 playhead 帧率运行），CDN 抖动或某段持续 503 时放大成请求风暴。改为与 2.2.8 翻译侧同一套语义：指数退避（2s→4s）、三次连败后标毒并写入 lastError

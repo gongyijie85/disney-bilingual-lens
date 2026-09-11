@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>render-guard</title></head>
+<body>
+<script src="../src/ui.js"></script>
+<script>
+// v2.2.8 回归：字幕行按文本比对跳过重渲染（P1）。
+// 真实症状不是"慢"，而是高亮承载在会被逐帧销毁的按钮元素上，导致点词后
+// 高亮数帧内丢失、hover 定时器拿到脱离节点。所以断言查的是活 DOM。
+//
+// 结果写进 <html data-result>，供 headless Chrome --dump-dom 抓取判定。
+(function () {
+  const pass = [], fail = [];
+  const ok = (name, cond, evidence) => (cond ? pass : fail).push(name + (cond ? "" : "  →  " + JSON.stringify(evidence)));
+  const ui = window.DBLensUI;
+
+  ui.apply({ enabled: true, hoverEnabled: true, hudEnabled: false, fontSize: 26, bottom: 14, englishFirst: true });
+
+  const line = document.getElementById("disney-bilingual-lens-root").shadowRoot.querySelector(".line.english");
+  const zh = document.getElementById("disney-bilingual-lens-root").shadowRoot.querySelector(".line.chinese");
+  const A = "I have been waiting for this moment my dear friend";
+  const B = "Nothing else matters in this scene";
+
+  ui.renderCaption(A, "中文A", {});
+  const words = line.querySelectorAll("button.word");
+  ok("每个英文单词生成一个可点元素", words.length === A.split(" ").length, words.length);
+
+  const target = words[3];
+  target.click();
+  ok("点击后活 DOM 中存在高亮元素", !!line.querySelector('[data-active="true"]'), "none");
+
+  for (let i = 0; i < 20; i++) ui.renderCaption(A, "中文A", {});
+  const live = line.querySelector('[data-active="true"]');
+  ok("P1 核心：同文本连续 20 帧后高亮仍在活 DOM 中", live === target, live ? "换成了别的节点" : "高亮丢失");
+  ok("P1 核心：同文本重渲染不销毁单词节点", target.isConnected, "节点已被替换");
+
+  ui.renderCaption(B, "中文B", {});
+  const nowWords = line.querySelectorAll("button.word");
+  ok("文本变化时仍正常换行", Array.prototype.map.call(nowWords, (b) => b.textContent).join(" ") === B.split(" ").join(" "), nowWords.length);
+  ok("换行确实产生新节点", nowWords[0] !== target, "意外复用");
+
+  const zhBefore = zh.firstChild;
+  for (let i = 0; i < 10; i++) ui.renderCaption(B, "中文B", {});
+  ok("中文行同文本不重复替换文本节点", zh.firstChild === zhBefore, "文本节点被反复重建");
+
+  ui.renderCaption(B, "", { pending: true });
+  ok("pending 占位显示省略号", zh.textContent === "…", zh.textContent);
+  ui.renderCaption(B, "译文到了", { pending: false });
+  ok("占位被真实译文替换", zh.textContent === "译文到了", zh.textContent);
+
+  ui.apply({ enabled: false });
+  ui.renderCaption(B, "译文到了", {});
+  ui.apply({ enabled: true });
+  ui.renderCaption(B, "译文到了", {});
+  ok("关闭再开启后字幕不空白", line.querySelectorAll("button.word").length === B.split(" ").length, line.innerHTML.slice(0, 60));
+
+  const box = document.createElement("pre");
+  box.id = "report";
+  box.textContent = JSON.stringify({ pass: pass, fail: fail });
+  document.body.appendChild(box);
+  document.documentElement.setAttribute("data-result", fail.length ? "fail" : "pass");
+  document.title = "render-guard: " + pass.length + " passed, " + fail.length + " failed";
+})();
+</script>
+</body>
+</html>
