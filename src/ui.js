@@ -297,7 +297,15 @@
     }
   }
 
+  let lastEnglish = null;
+  let lastChinese = null;
+
   function renderEnglish(text) {
+    // 字幕每帧都要重画，但绝大多数帧上文本并未变化。重建英文行会销毁单词
+    // 节点上承载高亮的 data-active，令已选中的词失去标记、hover 定时器拿到
+    // 脱离节点，因此文本未变时必须跳过。
+    if (text === lastEnglish) return;
+    lastEnglish = text;
     englishLine.replaceChildren();
     const words = [];
     const s = String(text || "");
@@ -326,7 +334,11 @@
       return;
     }
     renderEnglish(english);
-    chineseLine.textContent = chinese || (meta && meta.pending ? "…" : "");
+    const chineseText = chinese || (meta && meta.pending ? "…" : "");
+    if (chineseText !== lastChinese) {
+      lastChinese = chineseText;
+      chineseLine.textContent = chineseText;
+    }
     captionStack.hidden = false;
     if (card && !card.hidden) {
       const official = card.querySelector(".card-official");

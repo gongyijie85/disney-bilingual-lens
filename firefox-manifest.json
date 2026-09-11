@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Disney 双语字幕学习助手",
   "description": "Disney+ 英文官方字幕 + 官方中文/机器翻译双语显示，悬停查词，带自诊断面板。支持 Firefox。",
-  "version": "2.2.7",
+  "version": "2.2.8",
   "browser_specific_settings": {
     "gecko": {
       "id": "disney-bilingual-lens@gongyijie85.github.io",

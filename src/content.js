@@ -92,10 +92,26 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "sync") return;
     chrome.storage.sync.get(DEFAULTS).then((stored) => {
+      const previous = settings;
       settings = { ...DEFAULTS, ...stored };
       ui.apply(settings);
-      if (!settings.enabled) setStatus("disabled", "已停用", "");
-      else if (state.phase === "disabled") setStatus("hunting", "正在识别字幕轨道", "等待 Disney 播放器加载清单");
+      if (!settings.enabled) {
+        setStatus("disabled", "已停用", "");
+        return;
+      }
+      if (state.phase === "disabled") setStatus("hunting", "正在识别字幕轨道", "等待 Disney 播放器加载清单");
+      if (previous.chinese !== settings.chinese) {
+        // 目标语言一变，旧语言的既得译文和在途响应都不能再用：代号递增让在途
+        // 响应落地前被丢弃，否则切到繁体仍会持续显示简体。
+        translateGen += 1;
+        translateCache.clear();
+        translateInflight.clear();
+        state.translatedCount = 0;
+      }
+      if ((previous.mode !== settings.mode || previous.chinese !== settings.chinese) && state.master) {
+        chooseAndActivate(state.master.tracks);
+      }
+      persistStatus(true);
     });
   });
 
@@ -442,7 +458,9 @@
       return;
     }
 
-    const signature = [english.url, chinese ? chinese.url : "translate"].join("|");
+    // 签名必须含 useTranslate：无官方中文轨时，「仅官方字幕」与「始终机器翻译」
+    // 的中文行语义不同，若都折叠成同一个占位值就会被下面的早退跳过。
+    const signature = [english.url, chinese ? chinese.url : "none", useTranslate ? "mt" : "official"].join("|");
     if (state.english && state._signature === signature) return;
     state._signature = signature;
     state.generation += 1;
@@ -892,26 +910,54 @@
 
   // ---------- 机器翻译队列 ----------
 
-  const translateCache = new Map(); // text -> zh
+  const translateCache = new Map(); // text -> zh（仅"已定论"的结果才进这张表）
   const translateInflight = new Map();
+  const translateRetry = new Map(); // text -> { attempts, nextAt }
+  const TRANSLATE_MAX_ATTEMPTS = 3;
+  let translateGen = 0; // 目标语言偏好变化时代递增，用于丢弃过期的在途响应
+
+  function noteTranslateFailure(text, reason) {
+    const attempts = (translateRetry.get(text)?.attempts || 0) + 1;
+    if (attempts >= TRANSLATE_MAX_ATTEMPTS) {
+      // 连败后标毒：不再重试，但计入错误显示，避免静默永久空白
+      translateRetry.delete(text);
+      translateCache.set(text, "");
+      state.lastError = "翻译连续 " + attempts + " 次失败（" + reason + "）：" + text.slice(0, 40);
+      return;
+    }
+    translateRetry.set(text, { attempts, nextAt: Date.now() + 1000 * 2 ** attempts });
+  }
 
   function requestTranslation(text) {
-    if (!text || translateCache.has(text) || translateInflight.has(text) || killed) return;
+    if (!text || killed) return;
+    if (translateCache.has(text) || translateInflight.has(text)) return;
+    const pending = translateRetry.get(text);
+    if (pending && Date.now() < pending.nextAt) return; // 退避期内不打扰上游
+
+    const gen = translateGen;
     const p = safeChrome(() => chrome.runtime
       .sendMessage({ type: "translate-text", text, preference: settings.chinese })
       .then((res) => {
         translateInflight.delete(text);
-        const zh = res && res.ok ? res.translation || "" : "";
+        if (gen !== translateGen) return ""; // 语言偏好已变，这条结果作废
+        if (!res || !res.ok) {
+          noteTranslateFailure(text, (res && res.error) || "后台无响应");
+          return "";
+        }
+        // ok 即定论：空串表示上游确实给不出译文，属于终态而非失败
+        const zh = res.translation || "";
         translateCache.set(text, zh);
+        translateRetry.delete(text);
         if (zh) state.translatedCount += 1;
         return zh;
       })
-      .catch(() => {
+      .catch((e) => {
         translateInflight.delete(text);
-        translateCache.set(text, "");
+        if (gen === translateGen) noteTranslateFailure(text, e.message || "请求异常");
         return "";
       }));
-    translateInflight.set(text, p);
+    // 上下文已失效时 safeChrome 返回 undefined；记成在途会让该句永远停在 pending
+    if (p) translateInflight.set(text, p);
   }
 
   function translateFor(cue) {
