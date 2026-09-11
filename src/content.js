@@ -388,11 +388,24 @@
 
   // ---------- 轨道管理 ----------
 
+  const SEGMENT_MAX_ATTEMPTS = 3;
+
+  // loaded 同时承担「已完成」与「在途去重」两个职责，失败时会被退回，所以
+  // segAttempts / segPoisoned 必须与它一起重置：否则换集或滑动窗口切回全量
+  // 清单后，会带着上一集的标毒状态，那些分段永远不再加载。
+  function resetSegmentProgress(track) {
+    track.loaded = new Set();
+    track.segAttempts = new Map();
+    track.segPoisoned = new Set();
+  }
+
   function trackObject(meta) {
     return {
       ...meta,
       segments: [], // { url, start(playlist 轴), duration, sequence }
       loaded: new Set(),
+      segAttempts: new Map(), // url -> { attempts, nextAt } 失败退避
+      segPoisoned: new Set(), // 连败到上限的分段，不再重试但计入错误
       cues: [], // { start(全局), end(全局), text }
       mpegtsAnchor: null, // MPEGTS 轴 → playlist 轴 的归一常数
       offset: 0, // playlist 轴 → 渲染主轴（进度条稳态轴）的分轨偏移（v2.1.0）
@@ -527,7 +540,7 @@
       track.segments = parsed.segments;
       track.baseSequence = 0;
       track.cues = [];
-      track.loaded = new Set();
+      resetSegmentProgress(track);
       track.offset = 0;
       track.offsetAligned = false;
       textIndex = null;
@@ -583,8 +596,10 @@
   // ---------- VTT 分段加载 ----------
 
   async function loadSegment(track, seg) {
-    if (track.loaded.has(seg.url)) return;
-    track.loaded.add(seg.url);
+    if (track.loaded.has(seg.url) || track.segPoisoned.has(seg.url)) return;
+    const pending = track.segAttempts.get(seg.url);
+    if (pending && Date.now() < pending.nextAt) return; // 退避期内不重打
+    track.loaded.add(seg.url); // 兼作在途去重，失败时退回
     try {
       const text = await fetchText(seg.url);
       const { cues, mpegtsSeconds, localBase } = core.parseVttSegment(text);
@@ -640,9 +655,20 @@
       if (mapped.length) {
         track.cues = core.dedupeCues(track.cues.concat(mapped));
       }
+      track.segAttempts.delete(seg.url);
     } catch (e) {
       track.loaded.delete(seg.url);
-      state.lastError = "VTT 分段加载失败: " + e.message;
+      const attempts = (pending ? pending.attempts : 0) + 1;
+      if (attempts >= SEGMENT_MAX_ATTEMPTS) {
+        // 标毒而非静默丢弃：渲染循环每帧都会调用本函数，不设上限就退化成帧率级
+        // 请求风暴；但也不能悄悄不显示，否则整段字幕无声缺失无从诊断。
+        track.segPoisoned.add(seg.url);
+        track.segAttempts.delete(seg.url);
+        state.lastError = "VTT 分段连续 " + attempts + " 次失败: " + e.message;
+      } else {
+        track.segAttempts.set(seg.url, { attempts, nextAt: Date.now() + 1000 * 2 ** attempts });
+        state.lastError = "VTT 分段加载失败（第 " + attempts + " 次，退避重试中）: " + e.message;
+      }
       persistStatus(true);
     }
   }
@@ -867,7 +893,9 @@
       if (!t) continue;
       t.segments = [];
       t.cues = [];
-      t.loaded = new Set();
+      // R 是用户唯一的自救入口：连标毒集合也要清，否则按 R 之后被标毒的
+      // 分段仍然永久不加载，这个键对本次的失败退避就等于失效。
+      resetSegmentProgress(t);
       t.mpegtsAnchor = null;
       t.offset = 0;
       t.offsetAligned = false;
