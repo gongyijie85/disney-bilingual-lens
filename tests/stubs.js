@@ -41,7 +41,7 @@ function install(options) {
     translateBehaviour: "ok", // ok | notok | reject
     vttMode: "ok",            // ok | fail
     fetchCount: { vtt: 0, manifest: 0 },
-    currentTime: 22.5,        // 22.5 - 20s 先验 ≈ 2.5s，落在 cue 覆盖区内
+    currentTime: 2.5,         // 落在桩 VTT 的 cue 区间（1–8s）内
     videoEl: null
   };
 
@@ -125,14 +125,35 @@ function install(options) {
 
   require(path.join(src, "content.js"));
 
+  // 虚拟时钟：被测代码的退避（translateRetry / segAttempts）与状态节流
+  // （persistStatus）都读 Date.now，接管它就能把「等过 2 秒退避」变成一次
+  // 显式推进。好处不只是快——它让「退避期内不得重打」从概率断言变成确定性的：
+  // 时间没被推进，就绝不该有新请求。CI 慢机器上的定时器饥饿再也红不了。
+  // performance.now 保持真实，播放器采样的 1.5s 新鲜度判断仍按真实时间走。
+  let vnow = Date.now();
+  const realDateNow = Date.now;
+  Date.now = () => vnow;
+
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   return {
     env,
     sleep,
-    // persistStatus 有 2s 节流，读状态前必须跨过去，否则拿到的是旧值
-    flush: () => sleep(2300),
+    advance: (ms) => { vnow += ms; },
+    now: () => vnow,
+    realNow: () => realDateNow(),
+    // 每帧之间留一点真实时间让 fetch / sendMessage 的 Promise 落地；
+    // 这个间隔不影响任何断言，因为退避判定只看虚拟时钟。
+    async drive(n, gap) {
+      for (let i = 0; i < n; i++) {
+        this.playerFrame(i);
+        await sleep(gap === undefined ? 6 : gap);
+      }
+    },
     status: async () => (await chrome.storage.local.get()).dblensStatus || {},
+    // 状态写入被 persistStatus 的 2s 虚拟节流挡住；推进虚拟时钟再跑一帧即可，
+    // 不再需要真实 sleep 跨窗口。
+    async flush() { vnow += 2100; await this.playerFrame(0); await sleep(20); },
     fireManifest: () => messageHandler({
       source: global.window,
       data: { channel: CHANNEL, sender: "injected", type: "m3u8", url: "https://cdn.test/index.m3u8" }
@@ -141,11 +162,10 @@ function install(options) {
       source: global.window,
       data: { channel: CHANNEL, sender: "injected", type: "player-time", position: env.currentTime + i / 60, duration: 600 }
     }),
-    async frames(n) { for (let i = 0; i < n; i++) { this.playerFrame(i); await sleep(4); } },
     setSync: async (patch) => {
       Object.assign(env.syncStore, patch);
       storageHandler({}, "sync");
-      await sleep(10); // 等 onChanged 里的 storage.sync.get().then() 链走完
+      await sleep(20); // 等 onChanged 里的 storage.sync.get().then() 链走完
     },
     pressKey: (code, shift) => keydownHandler({ code, shiftKey: !!shift, preventDefault() {}, target: { tagName: "BODY" } }),
     lastCaption: () => env.captions[env.captions.length - 1] || {}

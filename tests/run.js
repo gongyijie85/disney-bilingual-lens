@@ -41,12 +41,17 @@ function findBrowser() {
 
 function runNodeSuite(file) {
   process.stdout.write("\n▶ " + file + "\n");
+  const started = Date.now();
+  let okResult = true;
   try {
     execFileSync(process.execPath, [path.join(ROOT, file)], { stdio: "inherit", cwd: ROOT });
-    return true;
   } catch (_) {
-    return false;
+    okResult = false;
   }
+  // 断言上界是按退避窗口（2s / 4s）推导的，所以耗时本身就是判读依据：
+  // CI 上若逼近时限，红的可能是计时而不是逻辑。
+  console.log(`  ⏱ ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  return okResult;
 }
 
 function runDomSuite() {
