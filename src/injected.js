@@ -8,22 +8,35 @@
 
   const CHANNEL = "disney-bilingual-lens:v2";
   const M3U8_RE = /\.m3u8(?:$|[?#])/i;
-  const reported = new Set();
+  const reported = new Map(); // path -> latest complete URL and captured body
+  const latestRequests = new Map();
 
-  function report(rawUrl) {
+  function recordRequest(url) {
+    const key = String(url).split("?")[0];
+    const request = { key, url, startedAt: performance.now() };
+    latestRequests.set(key, request);
+    if (latestRequests.size > 400) latestRequests.delete(latestRequests.keys().next().value);
+    return request;
+  }
+
+  function report(rawUrl, text, request) {
+    // 按发起顺序认定新旧，防止旧签名的慢响应覆盖已完成的新签名。
+    if (request && latestRequests.get(request.key) !== request) return;
     let url = String(rawUrl || "");
     if (!url || url.startsWith("blob:") || url.startsWith("data:")) return;
     if (!M3U8_RE.test(url)) return;
-    // 去掉签名 query 作为去重键，避免同一路径反复上报
+    // 按路径限量，但保留签名；续签 URL 或新正文不能被旧记录吞掉。
     const key = url.split("?")[0];
-    if (reported.has(key)) return;
-    reported.add(key);
+    const previous = reported.get(key);
+    if (previous && previous.url === url && (text === undefined || previous.text === text)) return;
+    const entry = { url, text: typeof text === "string" ? text : undefined };
+    reported.set(key, entry);
     try {
-      window.postMessage({ channel: CHANNEL, sender: "injected", type: "m3u8", url }, "*");
+      window.postMessage({ channel: CHANNEL, sender: "injected", type: "m3u8", ...entry }, "*");
     } catch (_) {}
     // 上报数量保留上限，防止长会话内存增长
     if (reported.size > 400) {
-      const first = reported.values().next().value;
+      const first = reported.keys().next().value;
       reported.delete(first);
     }
   }
@@ -38,7 +51,18 @@
         const url =
           typeof input === "string" ? input :
           input && typeof input.url === "string" ? input.url : "";
-        if (url) report(url);
+        if (M3U8_RE.test(url)) {
+          const request = recordRequest(url);
+          // 读取副本，原 Promise/Response 原样交还播放器。优先复用已成功的
+          // 请求，避免独立重拉丢失播放器请求的签名或跨域语义。
+          p.then(async (response) => {
+            try {
+              if (!response.ok) { report(url, undefined, request); return; }
+              const text = await response.clone().text();
+              report(response.url || url, text, request);
+            } catch (_) { report(url, undefined, request); }
+          }, () => report(url, undefined, request));
+        }
       } catch (_) {}
       return p;
     };
@@ -47,7 +71,19 @@
   // ---- hook XHR ----
   const originalOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
-    try { report(url); } catch (_) {}
+    try {
+      if (M3U8_RE.test(String(url))) {
+        const request = recordRequest(String(url));
+        this.addEventListener("load", () => {
+          try {
+            const text = this.status >= 200 && this.status < 300 &&
+              (!this.responseType || this.responseType === "text") ? this.responseText : undefined;
+            report(this.responseURL || url, text, request);
+          } catch (_) { report(url, undefined, request); }
+        }, { once: true });
+        this.addEventListener("error", () => report(url, undefined, request), { once: true });
+      }
+    } catch (_) { report(url); }
     return originalOpen.apply(this, arguments);
   };
 
@@ -56,8 +92,21 @@
   function scanPerformance() {
     try {
       const entries = performance.getEntriesByType("resource");
+      const latest = new Map();
       for (const e of entries) {
-        if (M3U8_RE.test(e.name)) report(e.name);
+        if (M3U8_RE.test(e.name)) latest.set(e.name.split("?")[0], e);
+      }
+      for (const [key, entry] of latest) {
+        const url = entry.name;
+        const request = latestRequests.get(key);
+        if (request && request.url !== url) {
+          if (!Number.isFinite(entry.startTime) || entry.startTime <= request.startedAt) continue;
+          // 播放器可以将续签请求转到 worker；新资源仍由兜底路径接管。
+          latestRequests.set(key, { key, url, startedAt: entry.startTime });
+        }
+        // 已捕获的正文优先于 performance 的历史 URL-only 记录。
+        const captured = reported.get(key);
+        if (captured?.url !== url || !captured.text) report(url);
       }
     } catch (_) {}
   }
@@ -95,12 +144,30 @@
       }, "*");
     } catch (_) {}
   }
+  let frameLoopRunning = false;
   function playerClockFrame() {
+    // 页面不可见时不注册下一帧：rAF 在后台标签页本就几乎不触发，但显式停掉
+    // 可以避免"恢复可见瞬间排队回调集中爆发"，也让意图可读。
+    // 注意不能连 500ms 的 setInterval 一起停（见下），否则恢复时时钟会残留旧值。
+    if (document.hidden) { frameLoopRunning = false; return; }
     reportPlayerTime();
     requestAnimationFrame(playerClockFrame);
   }
+  frameLoopRunning = true;
   requestAnimationFrame(playerClockFrame);
+  // setInterval 保持 500ms 常驻：这是"用户切回页面时立刻拿到新鲜 playhead"的保证。
+  // 5 分钟一集的量级下这点开销可忽略，而停掉它会让恢复可见后的首帧显示旧字幕。
   setInterval(reportPlayerTime, 500);
+
+  // 恢复可见时重新拉起 rAF 循环（hidden 期间它已自行退出，不会自动回来）
+  try {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && !frameLoopRunning) {
+        frameLoopRunning = true;
+        requestAnimationFrame(playerClockFrame);
+      }
+    });
+  } catch (_) {}
 
   // ---- 通知隔离 world：MAIN 侧已就绪（隔离 world 收到后回发设置）----
   try {
@@ -113,9 +180,9 @@
     const msg = event.data;
     if (!msg || msg.channel !== CHANNEL || msg.sender !== "content" || msg.type !== "hello") return;
     reportPlayerTime();
-    for (const url of reported) {
+    for (const entry of reported.values()) {
       try {
-        window.postMessage({ channel: CHANNEL, sender: "injected", type: "m3u8", url }, "*");
+        window.postMessage({ channel: CHANNEL, sender: "injected", type: "m3u8", ...entry }, "*");
       } catch (_) {}
     }
   });

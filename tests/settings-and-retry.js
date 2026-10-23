@@ -65,19 +65,37 @@ const { env } = h;
   await h.drive(12);
   t.ok("B2 reject 不当终态，恢复后仍能出译文", /译文-zh-Hans/.test(h.lastCaption().zh), h.lastCaption());
 
-  // ---- B2：连败到上限后停止，且必须可见 ----
+  // ---- B2：连败后进入冷却（而非永久标毒），且失败必须可见 ----
+  // 语义变更说明：修复前连败 3 次即 cacheSet(text,"")，把失败压成"确认无译文"的
+  // 终态，从此该句整集不再出中文。正确语义是"失败保持未决"——不写缓存，但拉长
+  // 重试间隔，播放头再次经过时仍有机会成功。本段据此重写。
   env.translateBehaviour = "notok";
   await h.setSync({ chinese: "zh-Hant" });
   env.translateLog.length = 0;
   await h.drive(10);            // 第 1 次
   h.advance(2100); await h.drive(6);   // 第 2 次
-  h.advance(4100); await h.drive(6);   // 第 3 次 → 标毒
-  const poisonedAt = env.translateLog.length;
-  h.advance(60000); await h.drive(40);
-  t.ok("B2 标毒后即使时间大幅推进也不再重打", env.translateLog.length === poisonedAt, { at: poisonedAt, after: env.translateLog.length });
+  h.advance(4100); await h.drive(6);   // 第 3 次 → 进入 60s 冷却
+  const afterThree = env.translateLog.length;
+  t.ok("B2 连败 3 次后请求次数有上限（不是按帧重打）", afterThree > 0 && afterThree <= 12, afterThree);
+
+  // 冷却期内（不足 60s）不应重打
+  h.advance(30000); await h.drive(40);
+  t.ok("B2 冷却期内不重打", env.translateLog.length === afterThree,
+    { at: afterThree, after: env.translateLog.length });
+
   await h.flush();
-  t.ok("B2 持续失败会写入 lastError 而非静默空白", /翻译连续 3 次失败/.test((await h.status()).lastError || ""), (await h.status()).lastError);
-  t.ok("B2 标毒有上限（远小于按帧重打的量）", poisonedAt > 0 && poisonedAt <= 12, poisonedAt);
+  t.ok("B2 持续失败会写入 lastError 而非静默空白",
+    /翻译第 \d+ 次失败/.test((await h.status()).lastError || ""), (await h.status()).lastError);
+
+  // 核心修复：失败**不是**终态。越过冷却后必须允许重试，且上游恢复时应能出译文。
+  h.advance(61000); await h.drive(6);
+  t.ok("B2 核心：越过冷却后仍会重试（失败未被固化为终态）",
+    env.translateLog.length > afterThree, { at: afterThree, after: env.translateLog.length });
+
+  env.translateBehaviour = "ok";
+  h.advance(61000); await h.drive(10);
+  t.ok("B2 核心：上游恢复后该句仍能出译文（旧实现此句整集永久空白）",
+    /译文-zh-Hant/.test(h.lastCaption().zh || ""), h.lastCaption());
 
   process.exit(t.report() ? 0 : 1);
 })();

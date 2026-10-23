@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>DBLens 真机剖析</title>
+<style>
+  body { margin: 0; background: #101014; color: #eee; font: 14px/1.5 system-ui, sans-serif; }
+  #stage { position: relative; width: 1280px; height: 720px; background: #000; }
+  pre { padding: 12px; font: 12px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<!--
+  真机性能剖析夹具（对应优化方案 §四"未验证"项）
+
+  目的：把 Node 侧纯函数基准换成**真实浏览器引擎里的实测值**。Node 的 JIT 与
+  Chromium 不同，且真实页面还有布局/样式重算——尤其是字幕盒用了
+  `width: fit-content` + flex 居中，换字幕时会触发重排，这部分 Node 测不到。
+
+  方法：加载真实 src/core.js 与 src/ui.js，在真实 DOM 上跑固定次数的热路径调用，
+  用 performance.now() 计时。不依赖 Disney+ 页面，因此结论是**下界**：
+  真实播放页的节点更多、样式更复杂，实测只会更慢。
+
+  结果写入 report 区块与 html[data-result]，由 run-profiling.js 读回。
+-->
+<pre id="report">running…</pre>
+<div id="stage"></div>
+
+<script src="../src/core.js"></script>
+<script src="../src/ui.js"></script>
+<script>
+(function () {
+  const results = { pass: [], fail: [], metrics: {} };
+  const stage = document.getElementById("stage");
+
+  function now() { return performance.now(); }
+
+  // 生成 n 条 cue（2s 一条，与真实字幕节奏接近）
+  function mkCues(n, offset) {
+    const base = offset || 0;
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const st = base + i * 2;
+      out.push({ start: st, end: st + 1.8, text: "line number " + (base + i) });
+    }
+    return out;
+  }
+
+  const core = window.DBLensCore;
+
+  // ---------- 指标 1：dedupeCues 全量 vs mergeCues 增量（真实 V8）----------
+  function benchDedupe(segs, perSeg) {
+    let cues = [];
+    const t0 = now();
+    for (let s = 0; s < segs; s++) {
+      cues = core.dedupeCues(cues.concat(mkCues(perSeg, s * perSeg * 2)));
+    }
+    return { ms: now() - t0, n: cues.length };
+  }
+  function benchMerge(segs, perSeg) {
+    let cues = [];
+    const t0 = now();
+    for (let s = 0; s < segs; s++) {
+      cues = core.mergeCues(cues, mkCues(perSeg, s * perSeg * 2));
+    }
+    return { ms: now() - t0, n: cues.length };
+  }
+
+  {
+    const SEGS = 450, PER = 40; // 一集 45 分钟 ≈ 450 段
+    const before = benchDedupe(SEGS, PER);
+    const after = benchMerge(SEGS, PER);
+    results.metrics.dedupeFullMs = +before.ms.toFixed(1);
+    results.metrics.mergeIncrementalMs = +after.ms.toFixed(1);
+    results.metrics.mergeSpeedup = +(before.ms / Math.max(after.ms, 0.001)).toFixed(1);
+    results.metrics.cueCount = after.n;
+    if (after.n === before.n) {
+      results.pass.push("真机 450 段：cue 数一致（" + after.n + "）");
+    } else {
+      results.fail.push("真机 450 段：cue 数不一致 " + before.n + " vs " + after.n);
+    }
+    if (before.ms / Math.max(after.ms, 0.001) > 3) {
+      results.pass.push("真机 450 段：增量归并加速 " + results.metrics.mergeSpeedup + "x（" +
+        before.ms.toFixed(0) + "ms → " + after.ms.toFixed(0) + "ms）");
+    } else {
+      results.fail.push("真机 450 段：加速比不足（" + results.metrics.mergeSpeedup + "x）");
+    }
+  }
+
+  // ---------- 指标 2：cue 窗口裁剪的峰值内存占用（cue 条数）----------
+  {
+    let acc = [];
+    let maxLen = 0;
+    const T0 = now();
+    for (let s = 0; s < 900; s++) {  // 相当于连看两集
+      acc = core.mergeCues(acc, mkCues(20, s * 120));
+      acc = core.pruneCues(acc, s * 60, 300, 900).cues;
+      if (acc.length > maxLen) maxLen = acc.length;
+    }
+    results.metrics.windowMaxCues = maxLen;
+    results.metrics.windowRunMs = +(now() - T0).toFixed(1);
+    // 窗口 1200s、每 2s 一条 → 上限约 600 条。无裁剪时会到 18000 条。
+    if (maxLen <= 700) {
+      results.pass.push("真机窗口裁剪：900 步后峰值 cue 数被封顶为 " + maxLen + "（无裁剪将累积 18000）");
+    } else {
+      results.fail.push("真机窗口裁剪：峰值 cue 数 " + maxLen + " 超出预期上限");
+    }
+  }
+
+  // ---------- 指标 3：renderEnglish 守卫在真实布局下的收益 ----------
+  // 关键：Node 测不到布局重算。这里用真实 <div class="line"> + 真实 CSS
+  // （fit-content + flex 居中，与 content.js 注入的样式一致），
+  // 强制读取 offsetHeight 触发同步布局，才能包含重排成本。
+  {
+    const line = document.createElement("div");
+    line.style.cssText = "position:absolute;left:0;right:0;bottom:14px;display:flex;justify-content:center;";
+    const inner = document.createElement("div");
+    inner.className = "line";
+    inner.style.cssText = "width:fit-content;max-width:90%;display:flex;flex-wrap:wrap;justify-content:center;gap:0 0.28em;font-size:26px;";
+    inner.id = "englishLine";
+    line.appendChild(inner);
+    stage.appendChild(line);
+
+    const TEXT = "a subtitle line with exactly fourteen words in it here now ok";
+    const WORD_RE = /[A-Za-z]+(?:['’][A-Za-z]+)*/g;
+
+    // 被测：无守卫（每帧重建）
+    function renderNoGuard(text) {
+      inner.replaceChildren();
+      let cursor = 0, m;
+      WORD_RE.lastIndex = 0;
+      while ((m = WORD_RE.exec(text))) {
+        if (m.index > cursor) inner.append(document.createTextNode(text.slice(cursor, m.index)));
+        const b = document.createElement("button");
+        b.className = "word"; b.type = "button"; b.textContent = m[0];
+        b.dataset.lookup = m[0].toLowerCase();
+        inner.append(b);
+        cursor = m.index + m[0].length;
+      }
+      if (cursor < text.length) inner.append(document.createTextNode(text.slice(cursor)));
+      return inner.offsetHeight; // 强制同步布局（真实场景里每帧都会读/写）
+    }
+
+    // 被测：有守卫（文本未变则跳过）——与 src/ui.js:307 同语义
+    let lastEnglish = null;
+    function renderGuarded(text) {
+      if (text === lastEnglish) return inner.offsetHeight;
+      lastEnglish = text;
+      return renderNoGuard(text);
+    }
+
+    const FRAMES = 6000; // 100s @60fps
+    const CHANGES = 50;  // 每 2s 换一次字幕 → 50 次真实变化
+
+    function run(fn) {
+      let changes = 0;
+      const t0 = now();
+      for (let f = 0; f < FRAMES; f++) {
+        if (f % 120 === 0) changes++;
+        fn(TEXT + (f % 120 === 0 ? " v" + changes : ""));
+      }
+      return { ms: now() - t0, changes };
+    }
+
+    const noGuard = run(renderNoGuard);
+    const guarded = run(renderGuarded);
+    results.metrics.renderNoGuardMs = +noGuard.ms.toFixed(1);
+    results.metrics.renderGuardedMs = +guarded.ms.toFixed(1);
+    results.metrics.renderSpeedup = +(noGuard.ms / Math.max(guarded.ms, 0.001)).toFixed(1);
+    results.metrics.forcedLayouts = FRAMES;
+
+    results.pass.push("真机渲染守卫：6000 帧含强制布局，" +
+      noGuard.ms.toFixed(0) + "ms → " + guarded.ms.toFixed(0) + "ms（" +
+      results.metrics.renderSpeedup + "x，字幕实际变化 " + noGuard.changes + " 次）");
+    results.pass.push("真机渲染守卫：折算每秒主线程占用 " +
+      (noGuard.ms / (FRAMES / 60)).toFixed(2) + "ms/s → " + (guarded.ms / (FRAMES / 60)).toFixed(2) + "ms/s");
+  }
+
+  // ---------- 指标 4：pickVideo 查询成本（真实 querySelectorAll）----------
+  {
+    // 造一批干扰节点，模拟 Disney 页面的 DOM 规模
+    const noise = document.createDocumentFragment();
+    for (let i = 0; i < 1500; i++) {
+      const d = document.createElement("div");
+      d.className = "player-chrome-" + (i % 20);
+      noise.appendChild(d);
+    }
+    stage.appendChild(noise);
+    for (let i = 0; i < 3; i++) {
+      const v = document.createElement("video");
+      v.width = 640; v.height = 360;
+      stage.appendChild(v);
+    }
+
+    const ITER = 4000;
+    // 现状：每次 querySelectorAll + reduce 打分
+    let sink = 0;
+    const t0 = now();
+    for (let i = 0; i < ITER; i++) {
+      const vids = document.querySelectorAll("video");
+      sink += vids.length;
+    }
+    const queryMs = now() - t0;
+
+    // 优化：缓存引用 + isConnected。
+    // 注意：单轮 4000 次会低于计时器分辨率（测得 0ms），那样的"加速比"是假的。
+    // 故重复 ROUNDS 轮取总耗时，再折算单次——这样才能得到可信的下限值。
+    const cached = document.querySelectorAll("video")[0];
+    const ROUNDS = 50;
+    const t1 = now();
+    for (let r = 0; r < ROUNDS; r++) {
+      for (let i = 0; i < ITER; i++) {
+        sink += (cached && cached.isConnected) ? 1 : 0;
+      }
+    }
+    const cachedMs = (now() - t1) / ROUNDS; // 折算回单轮，与 queryMs 同口径
+
+    results.metrics.querySelectorAllMs = +queryMs.toFixed(2);
+    results.metrics.cachedRefMs = +cachedMs.toFixed(3);
+    results.metrics.cachedRounds = ROUNDS;
+    results.metrics.querySpeedup = +(queryMs / Math.max(cachedMs, 0.0001)).toFixed(1);
+    // renderFrame 每帧 6 个调用点 → 60fps 下每秒 360 次
+    results.metrics.queryMsPerSecondNoCache = +((queryMs / ITER) * 360).toFixed(3);
+    results.metrics.queryMsPerSecondCached = +((cachedMs / ITER) * 360).toFixed(4);
+    results.pass.push("真机 pickVideo：4000 次查询 " + queryMs.toFixed(2) + "ms → 缓存引用 " +
+      cachedMs.toFixed(3) + "ms（" + results.metrics.querySpeedup + "x，" + ROUNDS + " 轮平均）");
+    results.pass.push("真机 pickVideo：折算 360 次/s 的主线程占用 " +
+      results.metrics.queryMsPerSecondNoCache + "ms/s → " + results.metrics.queryMsPerSecondCached + "ms/s");
+  }
+
+  // ---------- 输出 ----------
+  const report = document.getElementById("report");
+  report.textContent = JSON.stringify(results, null, 2);
+  document.documentElement.setAttribute("data-result", results.fail.length ? "fail" : "pass");
+})();
+</script>
+</body>
+</html>

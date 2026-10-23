@@ -111,3 +111,47 @@ footer {
 }
 
 .tips li { margin: 2px 0; }
+
+/* 自定义端点待授权提示卡：默认隐藏，仅在需要时由 popup.js 显示 */
+.perm-card {
+  margin: 6px 0 2px;
+  padding: 10px 11px;
+  border: 1px solid #f0c674;
+  border-radius: 9px;
+  background: #fff8e6;
+}
+
+.perm-title {
+  margin-bottom: 4px;
+  color: #8a5a00;
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.perm-detail {
+  color: #6b5220;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.perm-card button {
+  margin-top: 7px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: #11405f;
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.perm-card button:disabled { opacity: 0.55; cursor: default; }
+
+.perm-result {
+  margin-top: 7px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.perm-result.ok { color: #0f7b4f; }
+.perm-result.error { color: #b3261e; }

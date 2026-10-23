@@ -84,6 +84,8 @@ function install(options) {
     querySelectorAll: (sel) => (sel === "video" ? [video] : []),
     getElementById: () => null,
     addEventListener: (k, f) => { if (k === "keydown") keydownHandler = f; },
+    // 让"摘除监听"可观测：killed 后应真的走这里，否则 [ ] \ R 会继续被吞
+    removeEventListener: (k, f) => { if (k === "keydown" && keydownHandler === f) keydownHandler = null; },
     fullscreenElement: null, documentElement: {}, body: null
   };
 
@@ -167,7 +169,14 @@ function install(options) {
       storageHandler({}, "sync");
       await sleep(20); // 等 onChanged 里的 storage.sync.get().then() 链走完
     },
-    pressKey: (code, shift) => keydownHandler({ code, shiftKey: !!shift, preventDefault() {}, target: { tagName: "BODY" } }),
+    pressKey: (code, shift) => {
+      if (!keydownHandler) return; // 已被摘除 → 页面自己处理
+      keydownHandler({ code, shiftKey: !!shift, preventDefault() {}, target: { tagName: "BODY" } });
+    },
+    // 与 pressKey 相同，但把事件原样交给调用方，便于观测 preventDefault 是否被调用
+    // （teardown-keys 用例需要区分"被拦下"与"交还页面"）。
+    pressKeyRaw: (evt) => { if (keydownHandler) keydownHandler(evt); },
+    hasKeydown: () => typeof keydownHandler === "function",
     lastCaption: () => env.captions[env.captions.length - 1] || {}
   };
 }

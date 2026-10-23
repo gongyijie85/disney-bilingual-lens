@@ -60,7 +60,7 @@
 
     <label class="row range-row">
       <span>手动同步 <b id="subOffsetValue">+0.0s</b></span>
-      <input type="range" id="subOffset" min="-10" max="10" step="0.5" />
+      <input type="range" id="subOffset" min="-30" max="30" step="0.5" />
     </label>
     <div class="hint">字幕比声音慢 → 调负值（播放页按 <code>[</code>）；比声音快 → 调正值（<code>]</code>）；<code>\</code> 归零。</div>
 
@@ -73,6 +73,14 @@
       <span>显示页面诊断角标</span>
       <input type="checkbox" id="hudEnabled" />
     </label>
+
+    <!-- 自定义翻译端点待授权时才显示：否则用户"配了端点却没生效"将毫无头绪 -->
+    <section id="permCard" class="perm-card" hidden>
+      <div class="perm-title">自定义翻译端点待授权</div>
+      <div id="permDetail" class="perm-detail"></div>
+      <button type="button" id="permGrant">授权该端点</button>
+      <div id="permResult" class="perm-result" hidden></div>
+    </section>
   </main>
 
   <footer>
@@ -87,6 +95,8 @@
     </div>
   </footer>
 
+  <!-- 复用同一份端点→origin 推导逻辑，避免 popup 与后台各写一套而漂移 -->
+  <script src="../src/translate-core.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

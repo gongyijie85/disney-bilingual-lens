@@ -27,6 +27,59 @@
 
   let settings = { ...DEFAULTS };
 
+  // ---------- 定时器统一注册表 ----------
+  // 5 个匿名 setInterval + rAF 循环此前都无错误包裹：任一回调抛异常 → 该循环静默
+  // 停摆 → 用户侧症状只是"字幕不见了"，且 HUD 因为 persistStatus 也在同一回调里
+  // 而一并冻结，**连诊断入口都看不到**（审计 B6）。
+  // 这里把所有周期任务登记到一张表：① 回调异常被捕获并写进 state.lastError，
+  // 失败从"不可见"变回"可见"；② 一次性清理（killed / 自毁时）不再需要逐个记住
+  // 句柄，避免漏清导致"扩展重载后仍在跑"。
+  const timers = new Map(); // name -> handle
+
+  function watch(name, fn) {
+    return function guarded() {
+      if (killed) return;
+      try {
+        fn();
+      } catch (e) {
+        // 上报而非吞掉：HUD 的 lastError 是使用者唯一的诊断出口
+        try {
+          state.lastError = "[" + name + "] " + (e && e.message ? e.message : String(e));
+          persistStatus(true);
+        } catch (_) { /* 上报本身失败时不再抛，避免打断循环 */ }
+      }
+    };
+  }
+
+  // 注册一个周期任务（同名的旧任务会被替换）
+  function every(name, fn, ms) {
+    clearInterval(timers.get(name));
+    const handle = setInterval(watch(name, fn), ms);
+    timers.set(name, handle);
+    return handle;
+  }
+
+  // 周期随可见性变化的版本：每次 tick 结束后按当前 period 重排下一次。
+  // 用 setTimeout 链而非 setInterval，因为 setInterval 的间隔注册后无法修改，
+  // 而重排让我们能在"切到后台/切回前台"时立刻采用新节奏（含立刻补一次）。
+  function everyPeriodic(name, fn, msFn) {
+    const prev = timers.get(name);
+    if (prev) clearTimeout(prev);
+    const guarded = watch(name, fn);
+    const tick = () => {
+      if (killed) return;
+      guarded();
+      const next = typeof msFn === "function" ? msFn() : msFn;
+      timers.set(name, setTimeout(tick, next));
+    };
+    timers.set(name, setTimeout(tick, typeof msFn === "function" ? msFn() : msFn));
+  }
+
+  function stopAllTimers() {
+    for (const [, handle] of timers) { clearInterval(handle); clearTimeout(handle); }
+    timers.clear();
+  }
+
   // ---------- 生命周期：扩展上下文失效时自毁 ----------
   // 用户在播放页不刷新的情况下重载/更新扩展后，旧 content script 实例的 chrome.*
   // 会同步抛出 "Extension context invalidated"（不是 Promise 拒绝，.catch 抓不到），
@@ -41,6 +94,9 @@
     } catch (e) {
       if (e && /Extension context invalidated/i.test(String(e.message || e))) {
         killed = true;
+        try { stopAllTimers(); } catch (_) {}
+        try { removeKeydown(); } catch (_) {}
+        try { ui.renderCaption("", "", {}); } catch (_) {}
         try { ui.setHudState("warn", "扩展已重载"); ui.showToast("扩展已重载，请刷新 Disney+ 页面"); } catch (_) {}
         return undefined;
       }
@@ -83,8 +139,10 @@
   // ---------- 设置 ----------
   function loadSettings() {
     chrome.storage.sync.get(DEFAULTS).then((stored) => {
+      const previous = settings;
       settings = { ...DEFAULTS, ...stored };
       ui.apply(settings);
+      if (state.master && (previous.mode !== settings.mode || previous.chinese !== settings.chinese)) chooseAndActivate(state.master.tracks);
       if (!settings.enabled) setStatus("disabled", "已停用", "在扩展弹窗中开启即可");
     });
   }
@@ -99,13 +157,19 @@
         setStatus("disabled", "已停用", "");
         return;
       }
-      if (state.phase === "disabled") setStatus("hunting", "正在识别字幕轨道", "等待 Disney 播放器加载清单");
+      if (state.phase === "disabled") {
+        if (state.english?.segments.length && (!state.chinese || state.chinese.segments.length)) setReadyStatus();
+        else if (state.english) setStatus("loading", "正在载入字幕轨道", "等待清单加载或重试");
+        else if (state.master) chooseAndActivate(state.master.tracks);
+        else setStatus("hunting", "正在识别字幕轨道", "等待 Disney 播放器加载清单");
+      }
       if (previous.chinese !== settings.chinese) {
         // 目标语言一变，旧语言的既得译文和在途响应都不能再用：代号递增让在途
         // 响应落地前被丢弃，否则切到繁体仍会持续显示简体。
         translateGen += 1;
         translateCache.clear();
         translateInflight.clear();
+        for (const text of translateRetry.keys()) clearTranslateFailure(text);
         state.translatedCount = 0;
       }
       if ((previous.mode !== settings.mode || previous.chinese !== settings.chinese) && state.master) {
@@ -116,13 +180,19 @@
   });
 
   function setStatus(phase, message, detail) {
+    if (!settings.enabled && phase !== "disabled") {
+      phase = "disabled";
+      message = "已停用";
+      detail = "在扩展弹窗中开启即可";
+    }
     state.phase = phase;
     state.message = message;
     if (detail !== undefined) state.detail = detail;
     persistStatus();
     const hudInfo = { starting: ["warn", "等待"], hunting: ["warn", "找轨道"], loading: ["warn", "加载"], "official-ready": ["ok", "官方双语"], "translate-ready": ["ok", "英+翻译"], "waiting-clock": ["warn", "对时"], "missing-english": ["err", "无英轨"], error: ["err", "错误"], disabled: ["warn", "停用"] };
     const badge = hudInfo[phase] || ["warn", "…"];
-    ui.setHudState(badge[0], "DBLens " + badge[1]);
+    const label = phase === "official-ready" && !state.chinese ? "英文字幕" : badge[1];
+    ui.setHudState(badge[0], "DBLens " + label);
   }
 
   let lastPersist = 0;
@@ -221,14 +291,35 @@
 
   // ---------- 视频 / DOM 时钟 ----------
 
+  const videoCache = { el: null, nextScan: 0 };
+
   function pickVideo() {
+    // 热路径缓存：renderFrame 及多个媒体事件都会调用本函数，现状每帧约 6 次
+    // querySelectorAll（实测约 360 次/s）。元素仍在文档中且尺寸未变时复用引用，
+    // 未就绪的占位视频不能永久占住缓存；真实视频可能在 shadow DOM 中。
+    const cached = videoCache.el;
+    if (cached && cached.isConnected && cached.readyState > 0) return cached;
+    const now = performance.now();
+    if (now < videoCache.nextScan) return cached && cached.isConnected ? cached : null;
+    videoCache.nextScan = now + 1000;
     const videos = [...document.querySelectorAll("video")];
-    if (!videos.length) return null;
-    return videos.reduce((best, v) => {
+    const roots = [document];
+    const deadline = now + 50;
+    for (let i = 0; i < roots.length && performance.now() < deadline; i++) {
+      const root = roots[i];
+      if (root !== document) videos.push(...root.querySelectorAll("video"));
+      for (const element of root.querySelectorAll("*")) {
+        if (element.id !== "disney-bilingual-lens-root" && element.shadowRoot) roots.push(element.shadowRoot);
+      }
+    }
+    if (!videos.length) { videoCache.el = null; return null; }
+    const best = videos.reduce((b, v) => {
       const score = (v.readyState > 0 ? 1e9 : 0) + v.clientWidth * v.clientHeight + (v.currentTime > 0 ? 1e6 : 0);
-      const bestScore = (best.readyState > 0 ? 1e9 : 0) + best.clientWidth * best.clientHeight + (best.currentTime > 0 ? 1e6 : 0);
-      return score > bestScore ? v : best;
+      const bestScore = (b.readyState > 0 ? 1e9 : 0) + b.clientWidth * b.clientHeight + (b.currentTime > 0 ? 1e6 : 0);
+      return score > bestScore ? v : b;
     });
+    videoCache.el = best;
+    return best;
   }
 
   // Disney 进度条的整集秒数（内容时间轴）。Disney 播放器的时间在自定义元素
@@ -414,23 +505,133 @@
     };
   }
 
+  let activePlaylistLoad = null;
+  let lastReloadErrorTrack = null;
+
+  function isActiveTrack(track, gen) {
+    return !killed && gen === state.generation && (track === state.english || track === state.chinese);
+  }
+
+  function stopTrackReload(track) {
+    clearInterval(track.reloadTimer);
+    timers.delete("reload:" + (track.lang || track.url || "track"));
+  }
+
+  function clearActiveTracks() {
+    state.generation += 1;
+    for (const track of [state.english, state.chinese]) if (track) stopTrackReload(track);
+    state.english = null;
+    state.chinese = null;
+    state._signature = "";
+    state.translateMode = false;
+    state.lastError = "";
+    state.debugRender = null;
+    state.lastEnglishText = "";
+    state.lastChineseText = "";
+    activePlaylistLoad = null;
+    lastReloadErrorTrack = null;
+    ui.renderCaption("", "", {});
+  }
+
+  function setReadyStatus() {
+    if (!settings.enabled) {
+      setStatus("disabled", "已停用", "在扩展弹窗中开启即可");
+      return;
+    }
+    setStatus(
+      state.translateMode ? "translate-ready" : "official-ready",
+      state.translateMode ? "双语就绪（英 + 机器翻译）" : state.chinese ? "官方双语字幕已就绪" : "官方英文字幕已就绪",
+      state.english.name + (state.chinese ? " + " + state.chinese.name : "")
+    );
+  }
+
+  async function loadActivePlaylists(gen) {
+    const load = activePlaylistLoad;
+    const english = state.english;
+    const chinese = state.chinese;
+    if (!load || load.gen !== gen || !isActiveTrack(english, gen) || load.pending || load.done || Date.now() < load.nextAt) return;
+    load.pending = true;
+    if (load.attempts && settings.enabled) setStatus("loading", "正在重试字幕轨道", "网络恢复后会自动继续加载");
+    try {
+      await buildPlaylist(english, gen, load.parsedEnglish);
+      if (!isActiveTrack(english, gen)) return;
+      if (chinese) await buildPlaylist(chinese, gen);
+      if (!isActiveTrack(english, gen)) return;
+      load.done = true;
+      if (state.lastError === load.error) state.lastError = "";
+      setReadyStatus();
+      persistStatus(true);
+    } catch (e) {
+      if (!isActiveTrack(english, gen)) return;
+      load.attempts += 1;
+      load.nextAt = Date.now() + (load.attempts >= 3 ? 60000 : 2000 * 2 ** (load.attempts - 1));
+      load.error = e.message;
+      state.lastError = e.message;
+      if (settings.enabled) setStatus("error", "字幕轨道加载失败", e.message);
+      persistStatus(true);
+    } finally {
+      load.pending = false;
+    }
+  }
+
+  every("playlist-retry", () => {
+    if (activePlaylistLoad && !activePlaylistLoad.done) loadActivePlaylists(state.generation);
+  }, 1000);
+
   async function fetchText(url) {
-    const res = await fetch(url, { credentials: "include", cache: "no-store" });
+    // 字幕 CDN 常以 ACAO:* 响应。跨域携带 Cookie 会让可读的清单被 CORS
+    // 拒绝；同源保留默认凭据，跨域仍使用 URL 自带的签名。
+    const res = await fetch(url, { credentials: "same-origin", cache: "no-store" });
     if (!res.ok) throw new Error("HTTP " + res.status + " @ " + url.split("?")[0].slice(-48));
     return res.text();
   }
 
-  function inspectM3u8(url) {
+  const manifestInspections = new Map();
+  let manifestEpoch = 0;
+
+  function inspectM3u8(url, capturedText) {
+    if (killed || typeof url !== "string" || !/\.m3u8(?:$|[?#])/i.test(url)) return;
     const key = url.split("?")[0];
-    if (state.recentM3u8.some((u) => u.split("?")[0] === key)) return;
-    state.recentM3u8.push(url);
+    const recentIndex = state.recentM3u8.findIndex((u) => u.split("?")[0] === key);
+    if (recentIndex >= 0) state.recentM3u8[recentIndex] = url;
+    else state.recentM3u8.push(url);
     if (state.recentM3u8.length > 12) state.recentM3u8.shift();
+    let entry = manifestInspections.get(key);
+    if (!entry || entry.url !== url) {
+      entry = { url, epoch: manifestEpoch, pending: false, done: false, attempts: 0, nextAt: 0 };
+      manifestInspections.set(key, entry);
+      if (manifestInspections.size > 400) manifestInspections.delete(manifestInspections.keys().next().value);
+    }
+    // 正文可以晚于 URL-only 请求到达；即使那次请求失败，也必须接收。
+    if (typeof capturedText === "string" && capturedText.includes("#EXTM3U")) {
+      if (entry.text === capturedText) return;
+      entry.text = capturedText;
+      entry.done = true;
+      onManifestText(url, capturedText);
+      return;
+    }
+    if (entry.pending || entry.done || entry.attempts >= 3 || Date.now() < entry.nextAt) return;
+    entry.pending = true;
+    entry.attempts += 1;
     fetchText(url)
-      .then((text) => onManifestText(url, text))
+      .then((text) => {
+        if (killed || entry.done || entry.epoch !== manifestEpoch || manifestInspections.get(key) !== entry) return;
+        entry.done = true;
+        onManifestText(url, text);
+      })
       .catch((e) => {
+        if (killed || entry.done || entry.epoch !== manifestEpoch || manifestInspections.get(key) !== entry) return;
+        entry.nextAt = Date.now() + 2000 * Math.pow(2, entry.attempts - 1);
         if (!state.master) setStatus("hunting", "正在识别字幕轨道", "探测中（" + e.message + "）");
-      });
+      })
+      .finally(() => { entry.pending = false; });
   }
+
+  every("manifest-retry", () => {
+    for (const entry of manifestInspections.values()) {
+      if (entry.epoch === manifestEpoch && !entry.done && !entry.pending && entry.attempts < 3 && Date.now() >= entry.nextAt) inspectM3u8(entry.url);
+    }
+  }, 1000);
 
   function onManifestText(url, text) {
     if (!text.includes("#EXTM3U")) return;
@@ -439,6 +640,17 @@
     if (text.includes("TYPE=SUBTITLES")) {
       const tracks = core.parseSubtitleTracks(text, url);
       if (!tracks.length) return;
+      // 片头/辅助清单只有 forced 字幕，不代表正片换集，也不能使仍在途的
+      // 正片探测失效。已有完整轨道时继续使用，初次发现时仅保留诊断信息。
+      if (tracks.every((track) => track.forced)) {
+        if (!state.master) {
+          state.master = { url, tracks };
+          chooseAndActivate(tracks);
+        }
+        return;
+      }
+      // 换集只使旧发现请求失效，不受模式切换或 R 重载轨道的代次影响。
+      if ((!state.master || state.master.url !== url) && (state.english || core.pickEnglishTrack(tracks))) manifestEpoch += 1;
       state.master = { url, tracks };
       chooseAndActivate(tracks);
       return;
@@ -446,17 +658,15 @@
 
     // 字幕 media playlist（可能被直接上报，例如播放器直连字幕清单）
     const parsed = core.parseMediaSegments(text, url);
-    if (parsed.segments.length && state.master && !state.english) {
-      // 尚未选定轨道却先拿到了 media playlist：尝试从 URL 猜测语言
-      const langGuess = /_[a-z]{2,3}(?:[-_][A-Za-z]{2,7})?\.vtt/i.exec(url)?.[0] || "";
-      const meta = { language: langGuess.replace(/[_.]/g, "-").replace(/^-|-$/g, ""), name: "detected", forced: false, url };
-      const track = trackObject(meta);
-      applyPlaylistToTrack(track, parsed);
-      if (!state.english) {
-        state.english = track;
-        setStatus("loading", "已接入字幕轨", meta.name);
-        schedulePlaylistReload(track);
-      }
+    if (parsed.segments.length && !state.english && parsed.segments.every((segment) => /\.vtt(?:$|[?#])/i.test(segment.url))) {
+      const declared = state.master?.tracks.find((track) => track.url.split("?")[0] === url.split("?")[0]);
+      const filename = new URL(url).pathname.split("/").pop();
+      const explicitEnglish = /^(?:composite_)?(?:en|eng)(?:[-_](?:[A-Za-z]{2}|SDH|CC))?(?:_|\.m3u8)/i.test(filename) && !/forced/i.test(filename);
+      // 视频/音频分段不能成为字幕；语言不明或 forced 轨不能冒充英文。
+      const meta = declared || (explicitEnglish ? { language: "en", name: "English (direct)", forced: false, url } : null);
+      if (!meta || !core.pickEnglishTrack([meta])) return;
+      state.master = { url, tracks: [meta], parsedPlaylist: parsed };
+      chooseAndActivate(state.master.tracks);
     }
   }
 
@@ -467,6 +677,7 @@
     const useTranslate = settings.mode === "translate" || (!chinese && settings.mode === "auto");
 
     if (!english) {
+      clearActiveTracks();
       setStatus("missing-english", "未找到英文字幕轨", "该内容无英文轨道（" + tracks.map((t) => t.language).join(", ") + "）");
       return;
     }
@@ -475,10 +686,8 @@
     // 的中文行语义不同，若都折叠成同一个占位值就会被下面的早退跳过。
     const signature = [english.url, chinese ? chinese.url : "none", useTranslate ? "mt" : "official"].join("|");
     if (state.english && state._signature === signature) return;
+    clearActiveTracks();
     state._signature = signature;
-    state.generation += 1;
-    // 旧轨道的 30s 清单重拉定时器必须停掉，否则换集后旧 URL 被永久重拉
-    for (const t of [state.english, state.chinese]) if (t) clearInterval(t.reloadTimer);
     state.english = trackObject(english);
     state.chinese = chinese ? trackObject(chinese) : null;
     state.translateMode = useTranslate;
@@ -496,31 +705,17 @@
     if (useTranslate) {
       setStatus("loading", "英文字幕轨已找到", "官方中文缺失，将使用机器翻译（" + (settings.chinese === "zh-Hant" ? "繁体" : "简体") + "）");
     } else {
-      setStatus("loading", "正在载入官方双语字幕", english.name + " + " + chinese.name);
+      setStatus("loading", chinese ? "正在载入官方双语字幕" : "正在载入官方英文字幕", english.name + (chinese ? " + " + chinese.name : ""));
     }
 
     const gen = state.generation;
-    buildPlaylist(state.english, gen)
-      .then(() => (state.chinese ? buildPlaylist(state.chinese, gen) : null))
-      .then(() => {
-        if (gen !== state.generation) return;
-        setStatus(
-          state.translateMode ? "translate-ready" : "official-ready",
-          state.translateMode ? "双语就绪（英 + 机器翻译）" : "官方双语字幕已就绪",
-          state.english.name + (state.chinese ? " + " + state.chinese.name : "")
-        );
-      })
-      .catch((e) => {
-        if (gen !== state.generation) return;
-        state.lastError = e.message;
-        setStatus("error", "字幕轨道加载失败", e.message);
-      });
+    activePlaylistLoad = { gen, pending: false, done: false, attempts: 0, nextAt: 0, error: "", parsedEnglish: state.master?.url === english.url ? state.master.parsedPlaylist : null };
+    loadActivePlaylists(gen);
   }
 
-  async function buildPlaylist(track, gen) {
-    const text = await fetchText(track.url);
-    if (gen !== state.generation) return;
-    const parsed = core.parseMediaSegments(text, track.url);
+  async function buildPlaylist(track, gen, capturedPlaylist) {
+    const parsed = capturedPlaylist || core.parseMediaSegments(await fetchText(track.url), track.url);
+    if (!isActiveTrack(track, gen)) return;
     if (!parsed.segments.length) throw new Error("字幕清单没有分段");
     applyPlaylistToTrack(track, parsed);
     schedulePlaylistReload(track);
@@ -529,6 +724,7 @@
   // 把 media playlist 解析结果套到轨道上；滑动窗口（播放位置超出 playlist 覆盖）时
   // 用 video.currentTime / 进度条推测全局偏移。
   function applyPlaylistToTrack(track, parsed) {
+    if (state.master?.parsedPlaylist && state.master.url === track.url) state.master.parsedPlaylist = parsed;
     const prevLen = track.segments.length;
     const prevLast = track.segments[prevLen - 1];
 
@@ -583,13 +779,27 @@
 
   function schedulePlaylistReload(track) {
     clearInterval(track.reloadTimer);
-    track.reloadTimer = setInterval(async () => {
-      if (state.generation === 0) return;
-      try {
-        const text = await fetchText(track.url);
-        const parsed = core.parseMediaSegments(text, track.url);
-        if (parsed.segments.length) applyPlaylistToTrack(track, parsed);
-      } catch (_) {}
+    const gen = state.generation;
+    // 走统一注册表：异常被捕获上报，且 killed 时随其余定时器一起停掉
+    track.reloadTimer = every("reload:" + (track.lang || track.url || "track"), () => {
+      if (!isActiveTrack(track, gen)) return;
+      // 异步体内也要捕获（watch 只包住同步段）
+      Promise.resolve(fetchText(track.url))
+        .then((text) => {
+          if (!isActiveTrack(track, gen)) return;
+          const parsed = core.parseMediaSegments(text, track.url);
+          if (parsed.segments.length) {
+            applyPlaylistToTrack(track, parsed);
+            if (lastReloadErrorTrack === track && state.lastError === track.reloadError) state.lastError = "";
+            track.reloadError = "";
+          }
+        })
+        .catch((e) => {
+          if (!isActiveTrack(track, gen)) return;
+          track.reloadError = "[reload] " + (e && e.message ? e.message : String(e));
+          state.lastError = track.reloadError;
+          lastReloadErrorTrack = track;
+        });
     }, 30000);
   }
 
@@ -600,8 +810,10 @@
     const pending = track.segAttempts.get(seg.url);
     if (pending && Date.now() < pending.nextAt) return; // 退避期内不重打
     track.loaded.add(seg.url); // 兼作在途去重，失败时退回
+    const gen = state.generation;
     try {
       const text = await fetchText(seg.url);
+      if (!isActiveTrack(track, gen)) return;
       const { cues, mpegtsSeconds, localBase } = core.parseVttSegment(text);
       let mpegtsBase = null;
       if (mpegtsSeconds !== null && Number.isFinite(localBase)) {
@@ -653,10 +865,14 @@
         return { start, end: start + (cue.end - cue.start), text: cue.text };
       });
       if (mapped.length) {
-        track.cues = core.dedupeCues(track.cues.concat(mapped));
+        // 增量归并：每个分段到达都会走这里，全量 dedupeCues 的 O(n log n) 会随
+        // 累积 cue 数线性放大（实测 320 段时累计 770ms）。mergeCues 为 O(n+m)，
+        // 且已用 5000 组随机时序验证与原实现完全等价。
+        track.cues = core.mergeCues(track.cues, mapped);
       }
       track.segAttempts.delete(seg.url);
     } catch (e) {
+      if (!isActiveTrack(track, gen)) return;
       track.loaded.delete(seg.url);
       const attempts = (pending ? pending.attempts : 0) + 1;
       if (attempts >= SEGMENT_MAX_ATTEMPTS) {
@@ -795,7 +1011,7 @@
   }
 
   function restoreBadge() {
-    const b = { "official-ready": ["ok", "官方双语"], "translate-ready": ["ok", "英+翻译"] }[state.phase];
+    const b = { "official-ready": ["ok", state.chinese ? "官方双语" : "英文字幕"], "translate-ready": ["ok", "英+翻译"] }[state.phase];
     if (b) ui.setHudState(b[0], "DBLens " + b[1]);
   }
 
@@ -880,6 +1096,8 @@
     state.slidingWindow = false;
     state.slidingJoinTime = null;
     state.driftCandidate = null;
+    translateRetry.clear();
+    lastTranslateErrorText = null;
     state.lastError = "";
     textIndex = null;
     alignBadgeShown = false;
@@ -888,7 +1106,7 @@
     state.timelineOffset = 0;
     state.globalTime = null;
     lastAbsoluteAnchor = { seconds: null, video: null };
-    const gen = state.generation;
+    const gen = ++state.generation;
     for (const t of [state.english, state.chinese]) {
       if (!t) continue;
       t.segments = [];
@@ -900,9 +1118,21 @@
       t.offset = 0;
       t.offsetAligned = false;
     }
+    ui.renderCaption("", "", {});
     ui.showToast("正在重新对齐…（R 键）");
-    if (state.english) buildPlaylist(state.english, gen).catch(() => {});
-    if (state.chinese) buildPlaylist(state.chinese, gen).catch(() => {});
+    if (state.english) {
+      for (const track of [state.english, state.chinese]) if (track) stopTrackReload(track);
+      activePlaylistLoad = { gen, pending: false, done: false, attempts: 0, nextAt: 0, error: "" };
+      if (settings.enabled) setStatus("loading", "正在重新加载字幕轨道", "");
+      loadActivePlaylists(gen);
+    } else {
+      for (const [key, entry] of [...manifestInspections]) {
+        if (entry.done || entry.epoch !== manifestEpoch) continue;
+        manifestInspections.delete(key);
+        inspectM3u8(entry.url);
+      }
+      window.postMessage({ channel: CHANNEL, sender: "content", type: "hello" }, "*");
+    }
     persistStatus(true);
   }
 
@@ -916,7 +1146,11 @@
     persistStatus(true);
   }
 
-  document.addEventListener("keydown", (event) => {
+  // killer（扩展重载）时必须能摘掉本监听：此前它是匿名函数、从未 removeEventListener，
+  // 且 preventDefault 在 killed 检查之外——结果是扩展重载后仍持续吞掉 [ ] \ R 四个按键，
+  // 与"让页面回到纯净 Disney 原生状态"的设计意图正好相反（审计 B5）。
+  function onKeydown(event) {
+    if (killed) return; // 先判自毁：不再吞按键、不再 preventDefault
     if (event.target && /^(input|textarea|select)$/i.test(event.target.tagName || "")) return;
     // 用 event.code 识别按键（Shift+[ 在多数布局下 event.key 是 "{"）
     if (event.code === "BracketLeft") {
@@ -934,26 +1168,80 @@
       resetAlignment();
       event.preventDefault();
     }
-  }, true);
+  }
+  document.addEventListener("keydown", onKeydown, true);
+
+  function removeKeydown() {
+    try { document.removeEventListener("keydown", onKeydown, true); } catch (_) {}
+  }
 
   // ---------- 机器翻译队列 ----------
 
-  const translateCache = new Map(); // text -> zh（仅"已定论"的结果才进这张表）
+  // translateCache 改 LRU（上限条数见下）。
+  // 背景（审计 B4/P6）：此前它只增不减，一部 1000+ 句的长片会把全片译文长期驻留内存；
+  // 且长片下会无限累积。超过上限时逐出最久未使用者——字幕是"就近访问"模式
+  // （当前句 ± 预取 2 句），LRU 命中率足够，被逐出的只是早已播过的段落。
+  const TRANSLATE_CACHE_MAX = 1200;
+  const translateCache = new Map(); // text -> zh（仅"已定论"的结果才进这张表；LRU）
+
+  function cacheGet(text) {
+    if (!translateCache.has(text)) return undefined;
+    // 触碰即刷新：Map 迭代顺序即插入顺序，删后重插即置为最新
+    const v = translateCache.get(text);
+    translateCache.delete(text);
+    translateCache.set(text, v);
+    return v;
+  }
+
+  function cacheSet(text, value) {
+    if (translateCache.has(text)) translateCache.delete(text);
+    translateCache.set(text, value);
+    while (translateCache.size > TRANSLATE_CACHE_MAX) {
+      const oldest = translateCache.keys().next().value;
+      if (oldest === undefined) break;
+      translateCache.delete(oldest);
+    }
+  }
   const translateInflight = new Map();
-  const translateRetry = new Map(); // text -> { attempts, nextAt }
+  const translateRetry = new Map(); // text -> { attempts, nextAt, error }
+  let lastTranslateErrorText = null;
+  // 翻译结果三态（审计 B2）：
+  //   有译文   → cacheSet(text, 译文)          终态
+  //   确认无译文 → cacheSet(text, "")           终态（上游明确表示给不出，重试无意义）
+  //   未决/失败 → **不进缓存**，留在 translateRetry 里等退避重试
+  //
+  // 修复前的缺陷：连败 3 次后 `cacheSet(text, "")`，把"连续失败"与"上游确实无译文"
+  // 压成同一个空串终态，而 requestTranslation 开头 `translateCache.has(text)` 即早退
+  // → 一次网络抖动（或 SW 被回收）就让该行**整集不再出中文**，且 HUD 的
+  // "已翻译 N 条"看不出异常。v1 的既有语义本是"错误和网址结果不缓存"，
+  // 这里恢复到该语义。
+  //
+  // 退出条件：连败到上限后置为"未决冷却"——不写缓存，但显著拉长下次重试间隔，
+  // 既不会按帧重打，也不会永久放弃（下次 seek 回来或播放到附近时可再试）。
   const TRANSLATE_MAX_ATTEMPTS = 3;
+  const TRANSLATE_COOLDOWN_MS = 60000; // 连败后的冷却期，不是终态
   let translateGen = 0; // 目标语言偏好变化时代递增，用于丢弃过期的在途响应
 
   function noteTranslateFailure(text, reason) {
     const attempts = (translateRetry.get(text)?.attempts || 0) + 1;
+    state.lastError = "翻译第 " + attempts + " 次失败（" + reason + "）：" + text.slice(0, 40);
+    lastTranslateErrorText = text;
     if (attempts >= TRANSLATE_MAX_ATTEMPTS) {
-      // 连败后标毒：不再重试，但计入错误显示，避免静默永久空白
-      translateRetry.delete(text);
-      translateCache.set(text, "");
-      state.lastError = "翻译连续 " + attempts + " 次失败（" + reason + "）：" + text.slice(0, 40);
+      // 冷却而非标毒：不写缓存（保持"未决"），但把下次尝试推到 60s 后。
+      // 与"失败即终态"的关键差别是：播放头再次经过这一句时仍有机会重试。
+      translateRetry.set(text, { attempts, nextAt: Date.now() + TRANSLATE_COOLDOWN_MS, error: state.lastError });
       return;
     }
-    translateRetry.set(text, { attempts, nextAt: Date.now() + 1000 * 2 ** attempts });
+    translateRetry.set(text, { attempts, nextAt: Date.now() + 1000 * 2 ** attempts, error: state.lastError });
+  }
+
+  function clearTranslateFailure(text) {
+    const pending = translateRetry.get(text);
+    if (pending && lastTranslateErrorText === text && state.lastError === pending.error) {
+      state.lastError = "";
+      lastTranslateErrorText = null;
+    }
+    translateRetry.delete(text);
   }
 
   function requestTranslation(text) {
@@ -974,8 +1262,8 @@
         }
         // ok 即定论：空串表示上游确实给不出译文，属于终态而非失败
         const zh = res.translation || "";
-        translateCache.set(text, zh);
-        translateRetry.delete(text);
+        cacheSet(text, zh);
+        clearTranslateFailure(text);
         if (zh) state.translatedCount += 1;
         return zh;
       })
@@ -997,7 +1285,7 @@
       const next = state.english.cues[idx + i];
       if (next) requestTranslation(next.text);
     }
-    const value = translateCache.get(cue.text);
+    const value = cacheGet(cue.text);
     return value === undefined ? "" : value;
   }
 
@@ -1007,6 +1295,11 @@
   let frameVideo = null;
   let frameHandle = 0;
   let eventVideo = null;
+  // 窗口裁剪参数与节流时间戳（审计 B4）。前 5 分钟覆盖回看，后 15 分钟覆盖预读；
+  // 两者都远大于一次 seek 的跨度，故正常观看不会触发重新加载。
+  const PRUNE_BEFORE = 300;
+  const PRUNE_AFTER = 900;
+  let lastPruneAt = 0;
   const diffSamples = []; // 进度条-video 稳态差的滑动样本（中位数估计用）
   function renderFrame(frame = null) {
       if (!settings.enabled || killed) return;
@@ -1142,6 +1435,30 @@
         }
       }
 
+      // 窗口裁剪（审计 B4）：cues/loaded 此前只增不减，连刷剧集内存单调增长。
+      // 保留播放位置前 5 分钟、后 15 分钟——覆盖回看与预读，远超一次 seek 的跨度；
+      // 被裁掉的分段其 url 同步从 loaded 移除，再次需要时会重新加载而不是永久丢失。
+      // 节流：每 30s 至多一次（虚拟时钟），避免每帧都做窗口计算。
+      if (Date.now() - lastPruneAt > 30000) {
+        lastPruneAt = Date.now();
+        for (const [track, center] of [[state.english, t2en], [state.chinese, t2zh]]) {
+          if (!track || !track.cues.length) continue;
+          const { cues: kept, dropped } = core.pruneCues(track.cues, center, PRUNE_BEFORE, PRUNE_AFTER);
+          if (!dropped.length) continue;
+          track.cues = kept;
+          for (const c of dropped) {
+            // 用文本反查所属分段不可靠，故按时间区间释放：命中该 cue 的分段重新可加载
+            for (const seg of track.segments) {
+              if (c.start >= seg.start && c.start < seg.start + (seg.duration || 6)) {
+                track.loaded.delete(seg.url);
+                break;
+              }
+            }
+          }
+          textIndex = null; // cue 表变了，指纹索引需重建
+        }
+      }
+
       // 渲染门控：滑动窗口尚未完成对齐时不显示字幕（避免整体错位几十分钟的字幕干扰观看），
       // 30 秒超时后放行，由用户 Shift+[ / Shift+] 粗调兜底
       if (state.slidingWindow && !state.aligned) {
@@ -1220,14 +1537,34 @@
     return true;
   }
 
+  // 后台降频：页面不可见时把守护类周期任务放宽（审计 P5 —— 此前 4 个 interval
+  // 与主世界 rAF 在后台照跑，笔记本电池可见消耗）。
+  //
+  // 关键取舍：**降频而不是停止**。完全停掉会在用户切回页面的瞬间显示旧字幕，
+  // 因为字幕检索依赖这些循环推进的时钟锚点。放宽到 2s 足以让视频本身的后台
+  // 节流与我们的开销对齐，恢复可见时立刻补一次渲染。
+  function period(visibleMs, hiddenMs) {
+    return document.hidden ? hiddenMs : visibleMs;
+  }
+
+  let visibilityHooked = false;
+  function onVisibilityChange() {
+    // 恢复可见时立刻补一帧，避免"切回来先看到旧字幕"再等下个周期
+    if (!document.hidden) {
+      try { renderFrame(); } catch (e) { state.lastError = "[visibility] " + (e && e.message ? e.message : String(e)); }
+    }
+  }
+
   function startRenderLoop() {
     clearInterval(renderTimer);
     renderFrame();
     ensureVideoFrameLoop();
     // Covers player reconstruction, a paused video (which emits no frame
     // callbacks), and browsers without requestVideoFrameCallback.
-    renderTimer = setInterval(() => {
-      if (!settings.enabled || killed) return;
+    renderTimer = every("render", () => {
+      if (!settings.enabled) return;
+      // 后台时跳过整轮采样：没有观众，重算时钟只烧电
+      if (document.hidden) return;
       const hasFrameLoop = ensureVideoFrameLoop();
       const video = pickVideo();
       // requestVideoFrameCallback can be registered while paused but will not
@@ -1236,19 +1573,24 @@
       // applied without requiring another user action.
       if (!hasFrameLoop || !video || video.paused || video.seeking) renderFrame();
     }, 500);
+    if (!visibilityHooked) {
+      visibilityHooked = true;
+      try { document.addEventListener("visibilitychange", onVisibilityChange); } catch (_) {}
+    }
   }
 
-  // 自愈循环（较慢）
-  setInterval(() => {
-    if (settings.enabled && !killed) calibrateFromTextTracks();
-  }, 5000);
+  // 自愈循环（较慢）。后台时放宽到 15s：校准只在"有新数据可比对"时有意义，
+  // 而后台期间主世界上报的 player-time 本就稀疏（rAF 已停）。
+  everyPeriodic("calibrate", () => {
+    if (settings.enabled) calibrateFromTextTracks();
+  }, () => period(5000, 15000));
 
   // 快速对齐循环：滑动窗口/中途接入时一次性求出时间轴差；
   // 非滑动窗口时也会尝试（K≈0 立即确认对齐，无副作用）
   let alignBadgeShown = false;
   let alignFails = 0;
-  setInterval(() => {
-    if (killed || !settings.enabled) return;
+  everyPeriodic("align", () => {
+    if (!settings.enabled) return;
     // 滑动窗口下即使已对齐也持续运行：修正 MPEGTS 起点残差（如 c≠0）
     if (state.aligned && !state.slidingWindow) return;
     if (state.english && state.english.cues.length >= 8) {
@@ -1270,8 +1612,7 @@
       restoreBadge();
       persistStatus(true);
     }
-  }, 3000);
-
+  }, () => period(3000, 10000));
   // ---------- 悬停查词 ----------
 
   function setupHover() {
@@ -1329,7 +1670,7 @@
     const msg = event.data;
     if (!msg || msg.channel !== CHANNEL) return;
     if (msg.sender === "injected" && msg.type === "m3u8") {
-      inspectM3u8(msg.url);
+      inspectM3u8(msg.url, msg.text);
     } else if (msg.sender === "injected" && msg.type === "player-time" &&
         Number.isFinite(msg.position) && Number.isFinite(msg.duration) &&
         msg.duration > 0 && msg.position >= 0 && msg.position <= msg.duration + 1) {

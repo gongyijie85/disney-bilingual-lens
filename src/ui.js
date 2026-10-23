@@ -28,6 +28,23 @@
   let hoverTimer = 0;
   let onWordActivate = null; // (lookup, sentence, buttonEl) => void
   let onSpeak = null;
+  let nativeSubtitleStyle = null;
+  const NATIVE_SUBTITLE_STYLE_ID = "disney-bilingual-lens-hide-native-subtitles";
+
+  function setNativeSubtitlesHidden(hidden) {
+    if (!hidden) {
+      nativeSubtitleStyle?.remove();
+      nativeSubtitleStyle = null;
+      return;
+    }
+    if (nativeSubtitleStyle?.isConnected) return;
+    document.getElementById(NATIVE_SUBTITLE_STYLE_ID)?.remove();
+    nativeSubtitleStyle = document.createElement("style");
+    nativeSubtitleStyle.id = NATIVE_SUBTITLE_STYLE_ID;
+    // Disney 的字幕节点位于这个宿主的 shadowRoot 内；宿主透明可隐藏整层而不改变布局。
+    nativeSubtitleStyle.textContent = "timed-text-override-region { opacity: 0 !important; } .hive-subtitle-renderer-wrapper { visibility: hidden !important; }";
+    (document.head || document.documentElement).appendChild(nativeSubtitleStyle);
+  }
 
   const CSS = `
     :host { all: initial; }
@@ -83,6 +100,13 @@
       border: 1px solid rgba(120,213,228,.3); border-radius: 50%;
     }
     .card-speak:hover { background: rgba(120,213,228,.15); }
+    .card-close {
+      all: unset; cursor: pointer; color: #cfe3ea; flex: 0 0 30px;
+      width: 30px; height: 30px; display: grid; place-items: center;
+      border: 1px solid rgba(120,213,228,.3); border-radius: 50%; font-size: 20px;
+    }
+    .card-close:hover { background: rgba(120,213,228,.15); }
+    .card-close:focus-visible { outline: 2px solid #78d5e4; outline-offset: 2px; }
     .card-body { padding: 8px 14px 12px; }
     .card-pos { color: #9fb7c2; font-size: 10px; text-transform: uppercase; letter-spacing: .08em; }
     .card-def { color: #d7e3e8; margin-top: 4px; }
@@ -161,6 +185,7 @@
       return;
     }
     document.getElementById("disney-bilingual-lens-root")?.remove();
+    document.getElementById(NATIVE_SUBTITLE_STYLE_ID)?.remove();
     host = document.createElement("div");
     host.id = "disney-bilingual-lens-root";
     shadow = host.attachShadow({ mode: "open" });
@@ -183,6 +208,7 @@
         <span class="card-word"></span>
         <span class="card-phonetic"></span>
         <button class="card-speak" title="朗读">▶</button>
+        <button type="button" class="card-close" aria-label="关闭取词卡" title="关闭取词卡（Esc）">×</button>
       </div>
       <div class="card-body">
         <div class="card-pos"></div>
@@ -197,6 +223,16 @@
       e.stopPropagation();
       if (onSpeak) onSpeak(card.dataset.word || "");
     });
+    card.querySelector(".card-close").addEventListener("click", (event) => {
+      event.stopPropagation();
+      hideCard();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || card.hidden) return;
+      event.preventDefault();
+      event.stopPropagation();
+      hideCard();
+    }, true);
 
     hud = el("div", "hud");
     hud.hidden = !settings.hudEnabled;
@@ -228,6 +264,7 @@
       if (!settings.hoverEnabled) return;
       const btn = event.target.closest?.("button.word");
       if (!btn) return;
+      clearTimeout(hideTimer);
       clearTimeout(hoverTimer);
       hoverTimer = setTimeout(() => activateWord(btn, false), 140);
     });
@@ -271,6 +308,7 @@
   }
 
   function activateWord(button, pin) {
+    clearTimeout(hideTimer);
     if (pin) pinned = true;
     englishLine?.querySelector('[data-active="true"]')?.removeAttribute("data-active");
     button.dataset.active = "true";
@@ -291,8 +329,10 @@
     englishLine.style.order = settings.englishFirst ? "1" : "2";
     chineseLine.style.order = settings.englishFirst ? "2" : "1";
     hud.hidden = !settings.hudEnabled;
+    if (!settings.hoverEnabled) hideCard();
     if (!settings.enabled) {
       captionStack.hidden = true;
+      setNativeSubtitlesHidden(false);
       hideCard();
     }
   }
@@ -331,6 +371,7 @@
     ensureRoot();
     if (!settings.enabled || (!english && !chinese)) {
       captionStack.hidden = true;
+      setNativeSubtitlesHidden(false);
       return;
     }
     renderEnglish(english);
@@ -340,6 +381,7 @@
       chineseLine.textContent = chineseText;
     }
     captionStack.hidden = false;
+    setNativeSubtitlesHidden(true);
     if (card && !card.hidden) {
       const official = card.querySelector(".card-official");
       if (official && !official.hidden && chinese) official.textContent = chinese;

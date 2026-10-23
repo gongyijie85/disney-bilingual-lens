@@ -166,17 +166,121 @@
 
   // ---------- 检索 ----------
 
+  function cueKey(c) {
+    // 数值化键：'12.34|13.50|text' 这类字符串键每段都要为全量 cue 重建，
+    // 实测是热路径的真正瓶颈（toFixed 约占总耗时 98%，见 reports/diagnose-merge.js）。
+    // 用 (start,end) 的百分秒整数组合成单个数字，配合文本前缀做嵌套 Set 去重，
+    // 既避免字符串分配，也避免大数组哈希。
+    return (Math.round(c.start * 100) >>> 0) * 4294967296 + (Math.round(c.end * 100) >>> 0);
+  }
+
+  // 全量去重（保留：用于测试、导入等一次性入口）。
+  // 热路径请用 mergeCues —— 每个分段到达都调用本函数会导致 O(n log n) × 段数，
+  // 实测 320 段时累计 770ms（见 reports/bench-optimization.js）。
   function dedupeCues(cues) {
     const seen = new Set();
     return cues
       .slice()
       .sort((a, b) => a.start - b.start || a.end - b.end)
       .filter((c) => {
-        const key = c.start.toFixed(2) + "|" + c.end.toFixed(2) + "|" + c.text;
+        const key = cueKey(c) + "\u0000" + c.text;
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
       });
+  }
+
+  // 增量归并：existing 与 incoming 均已按 (start, end) 有序，归并为新的有序数组。
+  // 复杂度 O(n+m) 而非 O((n+m) log(n+m))，且不复制已排序部分。
+  function mergeSortedCues(existing, incoming) {
+    if (!existing || !existing.length) return incoming ? incoming.slice() : [];
+    if (!incoming || !incoming.length) return existing;
+    const out = new Array(existing.length + incoming.length);
+    let i = 0, j = 0, k = 0;
+    while (i < existing.length && j < incoming.length) {
+      const a = existing[i], b = incoming[j];
+      if (a.start < b.start || (a.start === b.start && a.end <= b.end)) out[k++] = a, i++;
+      else out[k++] = b, j++;
+    }
+    while (i < existing.length) out[k++] = existing[i++];
+    while (j < incoming.length) out[k++] = incoming[j++];
+    out.length = k;
+    return out;
+  }
+
+  // 热路径入口：把一批新 cue 并入既有有序表。
+  //
+  // 去重策略（关键，两处勿改错）：
+  // ① 重复项只可能出现在**同一 start** 的组内 —— 跨 start 的 cue 键必然不同，
+  //    无需比较。
+  // ② 但组内可能夹杂 start 相同而 end/text 不同的其他 cue，排序后会把两个相同
+  //    的 cue 隔开（实测形态：[2/4/t0, 2/4/t2, 2/4/t0]）。所以不能只看相邻项。
+  //
+  // 性能关键：真实字幕数据里同一 start 的组**几乎恒为单元素**（实测 405.9 万组
+  // 全部大小为 1，见 tests/diagnose-group.js）。因此对单元素组不做任何分配——
+  // 直接推入；只有组内 ≥2 项时才建一个短命的 Set。若不分大小一律建 Set，会退化成
+  // 每段为全量 cue 各分配一次 Set，累计 O(n×段数)，实测从 47ms 劣化到 778ms。
+  //
+  // 复杂度：归并 O(n+m) + 仅对真正的多元素组做小 Set，整体 O(n+m)，无全量键。
+  // 已由 tests/perf-guard.js 用 1000 组随机时序 + 200 组乱序 seek 场景验证等价性。
+  function mergeCues(existing, incoming) {
+    if (!incoming || !incoming.length) return existing || [];
+    const fresh = incoming.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+    const merged = (!existing || !existing.length) ? fresh : mergeSortedCues(existing, fresh);
+    const out = [];
+    let i = 0;
+    while (i < merged.length) {
+      const first = merged[i];
+      // 快路径：下一个 cue 的 start 不同 → 本组只有一项，直接推入，零分配
+      if (i + 1 >= merged.length || merged[i + 1].start !== first.start) {
+        out.push(first);
+        i++;
+        continue;
+      }
+      // 慢路径：同 start 组有多项，才在组内去重
+      const start = first.start;
+      let j = i;
+      const seen = new Set();
+      while (j < merged.length && merged[j].start === start) {
+        const c = merged[j];
+        const key = c.end + "\u0000" + c.text;
+        if (!seen.has(key)) { seen.add(key); out.push(c); }
+        j++;
+      }
+      i = j;
+    }
+    return out;
+  }
+
+  // 窗口裁剪：只保留播放位置 ±keepSeconds 内的 cue。
+  //
+  // 背景（审计 B4）：track.cues / loaded / translateCache / textIndex 全部只增不减，
+  // 连刷剧集时内存单调增长，且 dedupe 与检索的代价随累积量上升。
+  //
+  // 为什么安全：字幕检索 cueAt 只关心当前时刻附近；被裁掉的 cue 若再次需要，
+  // 其分段仍可重新加载（loaded 集合同步清理即可）。保留冗余（默认前 5 分钟、
+  // 后 15 分钟）是为了覆盖用户回看与预读，远超一次 seek 的跨度。
+  //
+  // 入参 cues 必须按 start 有序（mergeCues 的产物天然满足）。
+  // 返回 { cues, dropped }，dropped 为被裁条目，调用方据此同步清 loaded。
+  function pruneCues(cues, center, keepBefore, keepAfter) {
+    if (!cues || cues.length < 2 || !Number.isFinite(center)) return { cues: cues || [], dropped: [] };
+    const lo = center - keepBefore;
+    const hi = center + keepAfter;
+    // 二分定位窗口左右端，避免每次裁剪都线性扫描全量
+    let left = 0, right = cues.length;
+    while (left < right) {
+      const mid = (left + right) >> 1;
+      if (cues[mid].end < lo) left = mid + 1; else right = mid;
+    }
+    let l2 = left, r2 = cues.length;
+    while (l2 < r2) {
+      const mid = (l2 + r2) >> 1;
+      if (cues[mid].start <= hi) l2 = mid + 1; else r2 = mid;
+    }
+    const kept = cues.slice(left, l2);
+    if (kept.length === cues.length) return { cues, dropped: [] };
+    return { cues: kept, dropped: cues.slice(0, left).concat(cues.slice(l2)) };
   }
 
   // 二分查找：时间点所在 cue（取 start <= time 的最后一个，校验 end）
@@ -278,6 +382,9 @@
     parseMediaSegments,
     parseVttSegment,
     dedupeCues,
+    mergeCues,
+    pruneCues,
+    cueKey,
     cueAt,
     segmentIndexesNear,
     formatClock,

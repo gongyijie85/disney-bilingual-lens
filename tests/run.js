@@ -13,7 +13,35 @@ const os = require("node:os");
 const path = require("node:path");
 
 const ROOT = path.join(__dirname, "..");
-const NODE_SUITES = ["test-core.js", "tests/settings-and-retry.js", "tests/segment-backoff.js"];
+const NODE_SUITES = [
+  "test-core.js",
+  "tests/subtitle-transport.js",
+  "tests/subtitle-lifecycle.js",
+  "tests/injected-manifest.js",
+  "tests/translation-flow.js",
+  "tests/translation-recovery.js",
+  "tests/popup-state.js",
+  "tests/settings-and-retry.js",
+  "tests/segment-backoff.js",
+  // 自毁后必须交还页面按键（B5）：匿名 keydown 从不摘除 + preventDefault 在
+  // killed 检查之外，会让"扩展已重载但按键仍失灵"这种静默故障复发。
+  "tests/teardown-keys.js",
+  // 长会话内存不得单调增长（B4）：cue 窗口裁剪 + translateCache LRU。
+  "tests/memory-window.js",
+  // 翻译引擎抽象层（O8/S4）：翻译校验 + 主/回退链。gtx 必须可被替换，
+  // 否则这个无 SLA 的非公开端点就是整条链路唯一的失败点。
+  "tests/translate-core.js",
+  // 两份 manifest 的版本/权限/脚本登记必须一致（B9）。build.ps1 只从
+  // manifest.json 读版本号，漂移会让 Firefox 包带上错误的版本而无任何检查变红。
+  "tests/manifest-consistency.js",
+  // 自定义端点的权限门控（O8-b）。这段决定用户配置的自建端点是被使用还是被
+  // 静默跳过：缺权限时 fetch 被拦、异常被回退链吞掉，界面毫无线索。
+  // 上一轮正是在这里出过"功能存在但不可达"的缺陷，故单独成套件。
+  "tests/background-engine-perm.js",
+  // 性能守卫：对热路径断言量级上界 + 语义等价。没有它，优化成果会在后续
+  // 重构中被悄悄抹掉，而症状只在用户侧表现为"卡"，不会有别的东西变红。
+  "tests/perf-guard.js"
+];
 const FIXTURE = path.join(__dirname, "render-guard.html");
 
 const BROWSER_CANDIDATES = [

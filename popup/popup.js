@@ -26,7 +26,11 @@ const els = {
   subOffsetValue: document.getElementById("subOffsetValue"),
   statusDot: document.getElementById("statusDot"),
   statusTitle: document.getElementById("statusTitle"),
-  statusDetail: document.getElementById("statusDetail")
+  statusDetail: document.getElementById("statusDetail"),
+  permCard: document.getElementById("permCard"),
+  permDetail: document.getElementById("permDetail"),
+  permGrant: document.getElementById("permGrant"),
+  permResult: document.getElementById("permResult")
 };
 
 function setForm(settings) {
@@ -110,7 +114,12 @@ function showStatus(status) {
   if (status.englishTrack) bits.push("英: " + status.englishTrack + " · " + status.englishCues + " 条");
   if (status.chineseTrack) bits.push("中(官方): " + status.chineseTrack + " · " + status.chineseCues + " 条");
   if (status.translateMode) bits.push("第二行: 机器翻译 · 已译 " + status.translatedCount + " 条");
-  if (status.clockSource) bits.push("时钟: " + status.clockSource + " @ " + formatTime(status.videoTime));
+  if (status.clockSource) {
+    const hasGlobalTime = Number.isFinite(status.globalTime);
+    const source = hasGlobalTime ? status.clockSource : "video";
+    const time = hasGlobalTime ? status.globalTime : status.videoTime;
+    bits.push("时钟: " + source + " · " + (hasGlobalTime ? "整集 " : "分段 ") + formatTime(time));
+  }
   if (typeof status.trackOffset === "number") {
     const fmt = (v) => (v >= 0 ? "+" : "") + Number(v).toFixed(2);
     bits.push("偏移: 轴间 " + fmt(status.trackOffset) + "s · 手动 " + fmt(status.subOffset || 0) + "s");
@@ -127,8 +136,68 @@ function formatTime(seconds) {
   return m + ":" + String(s % 60).padStart(2, "0");
 }
 
+// ---------- 自定义端点的主机权限（O8 闭环的第 3 步：给用户一个入口）----------
+//
+// 为什么必须有这一段：MV3 下跨域请求受 host 权限约束。用户配置了自建翻译端点却
+// 未授权时，fetch 会被拦截；异常又被回退链吞掉继续用 gtx —— 结果是"明明配了却
+// 没生效"，且界面上**没有任何线索**。后台侧已把这种情况写成 dblensEnginePending，
+// 这里负责把它变成一句人话 + 一个可点的按钮。
+// 约束：permissions.request 必须由用户手势触发，故只能放在按钮点击里。
+const PENDING_KEY = "dblensEnginePending";
+
+function showPending(pending) {
+  const origins = (pending && pending.origins) || [];
+  if (!pending || !origins.length) {
+    els.permCard.hidden = true;
+    return;
+  }
+  els.permCard.hidden = false;
+  els.permDetail.textContent = "已配置 " + (pending.endpoint || "自定义端点") +
+    "，但尚未获得访问权限，因此仍在使用内置引擎。点击下方按钮授权后才会生效。";
+  els.permResult.hidden = true;
+}
+
+// 注意：必须在**这里**直接调用 permissions.request，不能转发给后台去做。
+// Chrome 要求该函数在用户手势期间调用；手势不会跨越 sendMessage 传到
+// Service Worker，经后台转发会报 "Must be handling a user gesture"。
+async function grantPermission() {
+  els.permGrant.disabled = true;
+  els.permResult.hidden = true;
+  try {
+    const T = window.DBLensTranslate;
+    if (!T) throw new Error("translate-core 未加载");
+
+    const bag = await chrome.storage.sync.get("dblensEngine");
+    const custom = (bag && bag.dblensEngine && bag.dblensEngine.custom) || null;
+    const origins = T.requiredOrigins({ custom });
+    if (!origins.length) throw new Error("端点地址不是合法的 https URL");
+
+    const granted = await chrome.permissions.request({ origins });
+    if (!granted) {
+      els.permResult.textContent = "未授权：你拒绝了访问权限，自定义端点不会被使用。";
+      els.permResult.className = "perm-result error";
+      els.permResult.hidden = false;
+      return;
+    }
+    els.permResult.textContent = "已授权 " + origins.join("、") + "，自定义端点即将生效。";
+    els.permResult.className = "perm-result ok";
+    els.permCard.hidden = true;
+    await chrome.storage.local.remove(PENDING_KEY);
+  } catch (e) {
+    els.permResult.textContent = "授权失败：" + ((e && e.message) || String(e));
+    els.permResult.className = "perm-result error";
+    els.permResult.hidden = false;
+  } finally {
+    els.permGrant.disabled = false;
+  }
+}
+
+els.permGrant.addEventListener("click", grantPermission);
+
 chrome.storage.sync.get(DEFAULTS).then(setForm);
 chrome.storage.local.get("dblensStatus").then((v) => showStatus(v.dblensStatus));
+chrome.storage.local.get(PENDING_KEY).then((v) => showPending(v[PENDING_KEY]));
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.dblensStatus) showStatus(changes.dblensStatus.newValue);
+  if (area === "local" && changes[PENDING_KEY]) showPending(changes[PENDING_KEY].newValue);
 });

@@ -9,7 +9,7 @@
 // 高亮数帧内丢失、hover 定时器拿到脱离节点。所以断言查的是活 DOM。
 //
 // 结果写进 <html data-result>，供 headless Chrome --dump-dom 抓取判定。
-(function () {
+(async function () {
   const pass = [], fail = [];
   const ok = (name, cond, evidence) => (cond ? pass : fail).push(name + (cond ? "" : "  →  " + JSON.stringify(evidence)));
   const ui = window.DBLensUI;
@@ -53,6 +53,119 @@
   ui.apply({ enabled: true });
   ui.renderCaption(B, "译文到了", {});
   ok("关闭再开启后字幕不空白", line.querySelectorAll("button.word").length === B.split(" ").length, line.innerHTML.slice(0, 60));
+
+  // 取词卡关闭和禁用必须在真实 shadow DOM 上生效，并清理悬停定时器。
+  const shadow = document.getElementById("disney-bilingual-lens-root").shadowRoot;
+  const card = shadow.querySelector(".card");
+  const captionStack = shadow.querySelector(".captions");
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const cardTarget = line.querySelector("button.word");
+  const pointer = (type) => cardTarget.dispatchEvent(new PointerEvent(type, {
+    bubbles: true, composed: true, pointerType: "mouse", relatedTarget: document.body
+  }));
+
+  ui.hideCard();
+  cardTarget.click();
+  ok("点击单词可固定打开词卡", ui.isCardOpen && cardTarget.dataset.active === "true", card.hidden);
+  pointer("pointerover"); // 故意留下待执行的 hover，关闭按钮必须取消它。
+  const close = shadow.querySelector(".card-close");
+  ok("词卡提供可点击的关闭按钮", !!close && close.tagName === "BUTTON", close ? close.tagName : "missing");
+  if (close) close.click();
+  ok("点击关闭按钮立即收起词卡并清高亮", !ui.isCardOpen && !line.querySelector('[data-active="true"]'), card.hidden);
+  await wait(220);
+  ok("点击关闭后悬停定时器不会把词卡立即弹回", !ui.isCardOpen && !line.querySelector('[data-active="true"]'), card.hidden);
+
+  ui.hideCard();
+  cardTarget.click();
+  const escapeOpen = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, composed: true, cancelable: true });
+  document.body.dispatchEvent(escapeOpen);
+  ok("词卡打开时 Esc 收起词卡并清高亮", !ui.isCardOpen && !line.querySelector('[data-active="true"]'), card.hidden);
+  ui.hideCard();
+  const escapeClosed = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, composed: true, cancelable: true });
+  let escapeReachedWindow = false;
+  const observeEscape = (event) => { if (event === escapeClosed) escapeReachedWindow = true; };
+  window.addEventListener("keydown", observeEscape);
+  document.body.dispatchEvent(escapeClosed);
+  window.removeEventListener("keydown", observeEscape);
+  ok("未开词卡时 Esc 不阻止默认行为或页面传播", !escapeClosed.defaultPrevented && escapeReachedWindow, { prevented: escapeClosed.defaultPrevented, propagated: escapeReachedWindow });
+
+  cardTarget.click();
+  ui.apply({ hoverEnabled: false });
+  ok("关闭取词功能立即收起已开词卡并清高亮", !ui.isCardOpen && !line.querySelector('[data-active="true"]'), card.hidden);
+  pointer("pointerover");
+  cardTarget.click();
+  await wait(220);
+  ok("取词关闭后悬停或点击单词不再弹卡", !ui.isCardOpen && !line.querySelector('[data-active="true"]'), card.hidden);
+  ok("取词关闭后英文和中文字幕仍可见", !captionStack.hidden && captionStack.getBoundingClientRect().height > 0 && line.textContent === B && zh.textContent === "译文到了", { hidden: captionStack.hidden, english: line.textContent, chinese: zh.textContent });
+
+  ui.hideCard();
+  ui.apply({ hoverEnabled: true });
+  pointer("pointerout");
+  pointer("pointerover");
+  await wait(220);
+  ok("重新开启取词后悬停仍可打开词卡", ui.isCardOpen && cardTarget.dataset.active === "true", card.hidden);
+  ui.hideCard();
+  cardTarget.click();
+  ok("重新开启取词后点击仍可固定词卡", ui.isCardOpen && cardTarget.dataset.active === "true", card.hidden);
+
+  // 实际播放器把字幕节点放在 timed-text-override-region 的开放 shadow root 内。
+  // 同时保留 light DOM wrapper 夹具，覆盖旧播放器结构的兜底规则。
+  const makeNativeSubtitle = () => {
+    const wrapper = document.createElement("div");
+    wrapper.className = "hive-subtitle-renderer-wrapper";
+    const nativeLine = document.createElement("div");
+    nativeLine.textContent = B;
+    wrapper.appendChild(nativeLine);
+    return wrapper;
+  };
+  const nativeVisible = (wrapper) => {
+    const wrapperStyle = getComputedStyle(wrapper);
+    const lineStyle = getComputedStyle(wrapper.firstElementChild);
+    return wrapper.isConnected && wrapperStyle.display !== "none" &&
+      wrapperStyle.visibility === "visible" && wrapperStyle.opacity !== "0" &&
+      lineStyle.display !== "none" && lineStyle.visibility === "visible" && lineStyle.opacity !== "0";
+  };
+  const nativeHost = document.createElement("timed-text-override-region");
+  const nativeShadow = nativeHost.attachShadow({ mode: "open" });
+  const hostOpacity = () => getComputedStyle(nativeHost).opacity;
+
+  ui.hideCard();
+  ui.renderCaption("", "", {});
+  let nativeWrapper = makeNativeSubtitle();
+  nativeShadow.appendChild(nativeWrapper);
+  const fallbackWrapper = makeNativeSubtitle();
+  document.body.append(nativeHost, fallbackWrapper);
+  const nativeState = () => ({ hostOpacity: hostOpacity(), fallbackVisibility: getComputedStyle(fallbackWrapper).visibility });
+  ok("扩展字幕清空时 Disney 原生字幕可见", hostOpacity() === "1" && nativeVisible(fallbackWrapper), nativeState());
+
+  ui.renderCaption("", "译文到了", {});
+  ok("只有扩展中文时 Disney 原生字幕隐藏", hostOpacity() === "0" && !nativeVisible(fallbackWrapper) &&
+    !captionStack.hidden && zh.textContent === "译文到了", { ...nativeState(), chinese: zh.textContent });
+
+  ui.renderCaption(B, "译文到了", {});
+  ok("扩展英文显示时 Disney 原生字幕隐藏", hostOpacity() === "0" && !nativeVisible(fallbackWrapper) &&
+    !captionStack.hidden && line.textContent === B, { ...nativeState(), english: line.textContent });
+
+  const replacement = makeNativeSubtitle();
+  nativeWrapper.replaceWith(replacement);
+  nativeWrapper = replacement;
+  ok("Disney 动态替换 shadow root 字幕节点后仍隐藏", nativeShadow.contains(nativeWrapper) &&
+    nativeWrapper.isConnected && hostOpacity() === "0", nativeState());
+
+  ui.renderCaption("", "译文到了", {});
+  ok("扩展英文清空但中文仍在时 Disney 原生字幕保持隐藏", hostOpacity() === "0" &&
+    !nativeVisible(fallbackWrapper) && !captionStack.hidden, { ...nativeState(), captionsHidden: captionStack.hidden });
+
+  ui.renderCaption(B, "译文到了", {});
+  ui.renderCaption("", "", {});
+  ok("扩展字幕全部清空后 Disney 原生字幕恢复", hostOpacity() === "1" &&
+    nativeVisible(fallbackWrapper) && captionStack.hidden, { ...nativeState(), captionsHidden: captionStack.hidden });
+
+  ui.renderCaption(B, "译文到了", {});
+  ui.apply({ enabled: false });
+  ok("扩展关闭后 Disney 原生字幕恢复", hostOpacity() === "1" && nativeVisible(fallbackWrapper), nativeState());
+  nativeHost.remove();
+  fallbackWrapper.remove();
 
   const box = document.createElement("pre");
   box.id = "report";
