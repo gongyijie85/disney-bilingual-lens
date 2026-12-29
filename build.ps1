@@ -12,7 +12,7 @@ $version = (Get-Content manifest.json -Raw -Encoding UTF8 | ConvertFrom-Json).ve
 if (-not $version) { throw "manifest.json 解析失败：未取到 version" }
 
 # 进入安装包的文件清单（manifest 各自单独复制）
-$payload = @("src", "popup", "icons", "LICENSE", "README.md")
+$payload = @("src", "popup", "icons", "LICENSE", "README.md", "THIRD-PARTY-NOTICES.md", "licenses")
 
 # 清理并重建 staging 目录
 Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue

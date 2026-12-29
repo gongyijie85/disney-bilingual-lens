@@ -227,3 +227,7 @@ node tests/run.js
 ## 免责声明
 
 非官方扩展，与 Disney 无隶属关系；需要自备 Disney+ 订阅。仅供个人语言学习使用。
+
+## License and upstream attribution
+
+Original Disney Bilingual Lens code is MIT-licensed; see [LICENSE](LICENSE). The referenced/adapted MIT projects retain their original copyright and permission notices in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), included in both browser installation packages. This repository does not license Disney content or trademarks.

@@ -27,3 +27,17 @@ jobs:
       # 找不到浏览器时 run.js 主动判失败，而不是静默跳过。
       - name: Run test suite
         run: node tests/run.js
+
+  license-archives:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: node tests/license-packaging.js
+      - name: Build and verify both local archives (no publication)
+        shell: pwsh
+        run: |
+          .\build.ps1
+          .\tests\verify-license-archives.ps1
