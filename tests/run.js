@@ -15,6 +15,7 @@ const path = require("node:path");
 const ROOT = path.join(__dirname, "..");
 const NODE_SUITES = [
   "test-core.js",
+  "tests/license-packaging.js",
   "tests/subtitle-transport.js",
   "tests/subtitle-lifecycle.js",
   "tests/injected-manifest.js",
